@@ -1,0 +1,56 @@
+#!/usr/bin/env node
+const usage = `cocell serve
+cocell connect [--driver host|cellbox] CONFIG.json
+cocell list
+cocell exec DEVICE/PROJECT -- COMMAND [ARG ...]
+
+serve    Set COCELL_TOKEN and COCELL_DEVICE_TOKENS (JSON map of device names to distinct tokens).
+connect  Set COCELL_DEVICE_TOKEN for the device in CONFIG.json.
+list/exec  Set COCELL_TOKEN for operator access.
+With no client variables set, list and exec read ~/.config/cocell/client.env
+(or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and COCELL_TOKEN
+there, plus both TLS file paths if required. Any client variable disables this file.
+Set COCELL_URL for a remote server (wss://).
+For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.
+
+Host CONFIG.json (default)
+{
+  "device": "laptop",
+  "projects": [
+    { "name": "app", "cwd": "./app", "commands": [{ "name": "pwd", "path": "/bin/pwd" }] },
+    { "name": "api", "cwd": "./api", "commands": [{ "name": "cat", "path": "/bin/cat" }] }
+  ]
+}
+Relative directories resolve from the Connector's working directory.
+Cellbox CONFIG.json
+{
+  "device": "cluster",
+  "commands": [{ "name": "pwd", "path": "/bin/pwd" }]
+}
+Set CELLBOX_URL, CELLBOX_CLIENT_ID and optionally CELLBOX_TOKEN.
+Running Boxes use the default commands unless projects specifies a replacement list
+for that Box ID, e.g. "projects": [{"name":"app","commands":[{"name":"pwd","path":"/bin/pwd"}]}].
+Arguments appear in the Cellbox URL. Send sensitive input on stdin.
+Use cocell connect --driver cellbox CONFIG.json.
+
+Example call
+  cocell exec laptop/app -- pwd`;
+
+async function main() {
+  const [command, ...args] = process.argv.slice(2);
+  if (!command || command === '--help') return console.log(usage);
+  if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
+  if (command === 'connect' && args.length === 1)
+    return (await import('./connector.ts')).connect(args[0]);
+  if (command === 'connect' && args.length === 3 && args[0] === '--driver')
+    return (await import('./connector.ts')).connect(args[2], args[1]);
+  if (command === 'list' && !args.length) return (await import('./client.ts')).list();
+  if (command === 'exec' && args[1] === '--' && args[2])
+    return (await import('./client.ts')).exec(args[0], args[2], args.slice(3));
+  throw new Error(usage);
+}
+
+main().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

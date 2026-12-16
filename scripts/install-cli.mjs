@@ -1,0 +1,36 @@
+import {
+  cpSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const bin = join(homedir(), '.local', 'bin');
+const target = join(bin, 'cocell');
+const root = join(homedir(), '.local', 'share', 'cocell', 'client');
+const previous = lstatSync(target, { throwIfNoEntry: false });
+if (previous && (!previous.isSymbolicLink() || !readlinkSync(target).startsWith(root + '/')))
+  throw new Error('Move the existing ' + target + ' aside before installing');
+mkdirSync(bin, { recursive: true });
+mkdirSync(root, { recursive: true, mode: 0o700 });
+const release = mkdtempSync(join(root, 'cli-'));
+cpSync('dist', join(release, 'dist'), { recursive: true });
+cpSync('node_modules/ws', join(release, 'node_modules', 'ws'), {
+  recursive: true,
+  dereference: true,
+});
+writeFileSync(join(release, 'package.json'), '{"type":"module"}\n');
+const entry = join(release, 'dist', 'cli.js');
+const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);
+writeFileSync(entry, code);
+const link = join(bin, '.cocell-' + process.pid);
+symlinkSync(entry, link);
+renameSync(link, target);
+console.log('Installed ' + target);

@@ -1,0 +1,70 @@
+import { readFileSync } from 'node:fs';
+import WebSocket from 'ws';
+
+export const validName = (value: unknown): value is string =>
+  typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) && value !== '.' && value !== '..';
+
+export const validToken = (value: unknown): value is string =>
+  typeof value === 'string' && /^[!-~]+$/.test(value);
+
+export function token(key: 'COCELL_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_TOKEN') {
+  const value = process.env[key];
+  if (!validToken(value))
+    throw new Error('Set ' + key + ' to a nonempty ASCII token without spaces');
+  return value;
+}
+
+export function dial(path: string, credential = token()) {
+  const url = new URL(path, process.env.COCELL_URL ?? 'ws://127.0.0.1:7310');
+  if (
+    url.protocol !== 'wss:' &&
+    !(url.protocol === 'ws:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
+  ) {
+    throw new Error('Use wss:// for remote connections');
+  }
+  const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
+  if ((cert || key) && (!cert || !key || url.protocol !== 'wss:'))
+    throw new Error('Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY with a wss:// URL');
+  const socket = new WebSocket(url, {
+    ...(cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : {}),
+    headers: { Authorization: 'Bearer ' + credential },
+    handshakeTimeout: 8000,
+    perMessageDeflate: false,
+    maxPayload: 16 << 20,
+  });
+  socket.on('error', (error) => console.error(error.message));
+  let deadline: NodeJS.Timeout;
+  function reset() {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => socket.terminate(), 45000);
+  }
+  socket
+    .on('open', reset)
+    .on('ping', reset)
+    .on('close', () => clearTimeout(deadline));
+  return socket;
+}
+
+// stdin is raw binary. Output frames start with the file descriptor.
+// Text frames carry argv, EOF, signals and the final exit code.
+export function forward(source: NodeJS.ReadableStream, socket: WebSocket, fd?: 1 | 2) {
+  function send(chunk: Buffer) {
+    source.pause();
+    const data = fd ? Buffer.concat([Buffer.from([fd]), chunk]) : chunk;
+    socket.send(data, (error) => {
+      if (error) socket.terminate();
+      else if (socket.readyState === WebSocket.OPEN) source.resume();
+    });
+  }
+  function end() {
+    if (!fd && socket.readyState === WebSocket.OPEN) socket.send('eof');
+  }
+  function abort() {
+    socket.terminate();
+  }
+  source.on('data', send).once('end', end).once('error', abort);
+  socket.once('close', () => {
+    source.pause();
+    source.off('data', send).off('end', end).off('error', abort);
+  });
+}
