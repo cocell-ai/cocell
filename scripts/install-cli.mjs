@@ -1,5 +1,6 @@
 import {
   cpSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -26,6 +27,13 @@ cpSync('node_modules/ws', join(release, 'node_modules', 'ws'), {
   recursive: true,
   dereference: true,
 });
+const native = 'node_modules/node-pty';
+const binaries = existsSync(join(native, 'build/Release/pty.node'))
+  ? 'build/Release'
+  : 'prebuilds/' + process.platform + '-' + process.arch;
+for (const part of ['package.json', 'LICENSE', 'lib', binaries]) {
+  cpSync(join(native, part), join(release, native, part), { recursive: true });
+}
 writeFileSync(join(release, 'package.json'), '{"type":"module"}\n');
 const entry = join(release, 'dist', 'cli.js');
 const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);

@@ -60,12 +60,19 @@ export async function list() {
   }
 }
 
-export async function exec(target: string, command: string, args: string[]) {
+export async function exec(target: string, command: string, args: string[], tty = false) {
+  if (tty && (!process.stdin.isTTY || !process.stdout.isTTY))
+    throw new Error('-it requires a terminal for both stdin and stdout');
   const parts = target.split('/');
   if (parts.length !== 2 || !parts.every(validName) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
   loadClientConfig();
   const socket = dial('/open/' + target + '/' + command);
+  const wasRaw = process.stdin.isRaw;
+  const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
+  function resize() {
+    if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(size()));
+  }
   let deadline: NodeJS.Timeout | undefined;
   function cancel(signal: NodeJS.Signals) {
     if (deadline) return socket.terminate();
@@ -101,10 +108,18 @@ export async function exec(target: string, command: string, args: string[]) {
           output.once('drain', () => socket.resume());
         }
       });
-      socket.send(JSON.stringify(args));
+      if (tty) {
+        process.stdin.setRawMode(true);
+        process.stdout.on('resize', resize);
+      }
+      socket.send(JSON.stringify(tty ? { args, tty: size() } : args));
       forward(process.stdin, socket);
     });
   } finally {
+    if (tty) {
+      process.stdout.off('resize', resize);
+      process.stdin.setRawMode(wasRaw);
+    }
     clearTimeout(deadline);
     process.off('SIGINT', cancel);
     process.off('SIGTERM', cancel);

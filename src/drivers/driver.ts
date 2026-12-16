@@ -9,13 +9,20 @@ export interface Project {
   generation?: number;
 }
 
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
 export interface IO {
+  tty?: TerminalSize & { onResize(listener: (size: TerminalSize) => void): void };
   stdin: PassThrough;
   output(fd: 1 | 2, chunk: Buffer): Promise<void>;
   signal: AbortSignal;
 }
 
 export interface Driver {
+  supportsPty?: boolean;
   list(): Promise<Project[]>;
   exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
 }

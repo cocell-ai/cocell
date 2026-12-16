@@ -2,7 +2,7 @@
 const usage = `cocell serve
 cocell connect [--driver host|cellbox] CONFIG.json
 cocell list
-cocell exec DEVICE/PROJECT -- COMMAND [ARG ...]
+cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
 serve    Set COCELL_TOKEN and COCELL_DEVICE_TOKENS (JSON map of device names to distinct tokens).
 connect  Set COCELL_DEVICE_TOKEN for the device in CONFIG.json.
@@ -13,6 +13,7 @@ there, plus both TLS file paths if required. Any client variable disables this f
 Set COCELL_URL for a remote server (wss://).
 For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.
 
+-it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
 Host CONFIG.json (default)
 {
   "device": "laptop",
@@ -45,8 +46,12 @@ async function main() {
   if (command === 'connect' && args.length === 3 && args[0] === '--driver')
     return (await import('./connector.ts')).connect(args[2], args[1]);
   if (command === 'list' && !args.length) return (await import('./client.ts')).list();
-  if (command === 'exec' && args[1] === '--' && args[2])
-    return (await import('./client.ts')).exec(args[0], args[2], args.slice(3));
+  if (command === 'exec') {
+    const tty = args[0] === '-it';
+    if (tty) args.shift();
+    if (args[1] === '--' && args[2])
+      return (await import('./client.ts')).exec(args[0], args[2], args.slice(3), tty);
+  }
   throw new Error(usage);
 }
 
