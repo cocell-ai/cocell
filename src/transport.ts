@@ -46,7 +46,8 @@ export function dial(path: string, credential = token()) {
 }
 
 // stdin is raw binary. Output frames start with the file descriptor.
-// Text frames carry argv, EOF, signals and the final exit code.
+// Pipe requests start with argv. PTY requests start with { args, tty: { cols, rows } }.
+// Later text frames carry EOF, signals, window sizes or the final exit code.
 export function forward(source: NodeJS.ReadableStream, socket: WebSocket, fd?: 1 | 2) {
   function send(chunk: Buffer) {
     source.pause();

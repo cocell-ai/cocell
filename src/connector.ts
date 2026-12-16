@@ -4,7 +4,14 @@ import { WebSocket } from 'ws';
 import { dial, token, validName } from './transport.ts';
 import { host } from './drivers/host.ts';
 import { cellbox } from './drivers/cellbox.ts';
-import { DriverError, type Driver, type Project } from './drivers/driver.ts';
+import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+
+function terminalSize(value: unknown): TerminalSize {
+  const { cols, rows } = value as TerminalSize;
+  if (![cols, rows].every((n) => Number.isInteger(n) && n > 0 && n <= 65535))
+    throw new Error('Invalid terminal size');
+  return { cols, rows };
+}
 
 async function launch(
   socket: WebSocket,
@@ -14,8 +21,15 @@ async function launch(
   raw: string,
 ) {
   let args;
+  let size: TerminalSize | undefined;
+  let resize: ((size: TerminalSize) => void) | undefined;
   try {
-    args = JSON.parse(raw);
+    const request = JSON.parse(raw);
+    if (Array.isArray(request)) args = request;
+    else {
+      size = terminalSize(request.tty);
+      args = request.args;
+    }
     if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
       throw new Error();
     }
@@ -23,6 +37,11 @@ async function launch(
     return socket.close(1008, 'Invalid command arguments');
   }
 
+  if (size && !driver.supportsPty) {
+    socket.send(Buffer.from('\x02PTY unavailable on this device. Use exec without -it.\n'));
+    socket.send('125');
+    return;
+  }
   const controller = new AbortController();
   const stdin = new PassThrough();
   socket.once('close', () => controller.abort('SIGTERM'));
@@ -37,7 +56,13 @@ async function launch(
     const control = data.toString();
     if (control === 'eof') stdin.end();
     else if (control === 'SIGINT' || control === 'SIGTERM') controller.abort(control);
-    else socket.close(1008, 'Invalid control');
+    else if (resize) {
+      try {
+        resize(terminalSize(JSON.parse(control)));
+      } catch {
+        socket.close(1008, 'Invalid terminal resize');
+      }
+    } else socket.close(1008, 'Invalid control');
   });
   function output(fd: 1 | 2, chunk: Buffer) {
     return new Promise<void>((resolve) => {
@@ -50,7 +75,17 @@ async function launch(
   }
   let code;
   try {
-    code = await driver.exec(project, path, args, { stdin, output, signal: controller.signal });
+    code = await driver.exec(project, path, args, {
+      stdin,
+      output,
+      signal: controller.signal,
+      tty: size && {
+        ...size,
+        onResize(listener) {
+          resize = listener;
+        },
+      },
+    });
   } catch (error) {
     controller.abort('SIGTERM');
     const message = error instanceof DriverError ? error.message : 'Execution failed';
