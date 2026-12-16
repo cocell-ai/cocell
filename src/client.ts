@@ -1,7 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { parseEnv } from 'node:util';
+import { clientSettings } from './config.ts';
 import type { WebSocket } from 'ws';
 import { dial, validName, forward } from './transport.ts';
 
@@ -9,30 +6,10 @@ import { dial, validName, forward } from './transport.ts';
 function loadClientConfig() {
   const keys = ['COCELL_URL', 'COCELL_TOKEN', 'COCELL_CLIENT_CERT', 'COCELL_CLIENT_KEY'];
   if (keys.some((key) => process.env[key] !== undefined)) return;
-  const file = join(
-    process.env.XDG_CONFIG_HOME || join(homedir(), '.config'),
-    'cocell',
-    'client.env',
-  );
-  let fd;
-  try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw new Error('Cannot open ' + file);
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid()) || stat.mode & 0o077)
-      throw new Error('Use a private, owner-only client file (chmod 600): ' + file);
-    const values = parseEnv(readFileSync(fd, 'utf8'));
-    if (!values.COCELL_URL || !values.COCELL_TOKEN)
-      throw new Error('Expected COCELL_URL and COCELL_TOKEN in ' + file);
-    for (const key of keys) {
-      if (values[key] !== undefined) process.env[key] = values[key];
-    }
-  } finally {
-    closeSync(fd);
+  const values = clientSettings();
+  if (!values) return;
+  for (const key of keys) {
+    if (values[key] !== undefined) process.env[key] = values[key];
   }
 }
 
