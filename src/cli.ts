@@ -1,11 +1,19 @@
 #!/usr/bin/env node
 const usage = `cocell serve
+cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background]
+cocell project add DIR [--name NAME] [--command NAME=/absolute/path ...]
+cocell project remove NAME
 cocell connect [--driver host|cellbox] CONFIG.json
 cocell list
 cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
 serve    Set COCELL_TOKEN and COCELL_DEVICE_TOKENS (JSON map of device names to distinct tokens).
-connect  Set COCELL_DEVICE_TOKEN for the device in CONFIG.json.
+connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
+The default device is local. Use the exact device name configured by the server.
+With no URL override, use the address and TLS paths from client.env when available.
+--background saves private device settings and enables the Linux systemd user service.
+project  Managed Host projects reload automatically. Default command is pwd only.
+An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
 list/exec  Set COCELL_TOKEN for operator access.
 With no client variables set, list and exec read ~/.config/cocell/client.env
 (or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and COCELL_TOKEN
@@ -41,6 +49,12 @@ async function main() {
   const [command, ...args] = process.argv.slice(2);
   if (!command || command === '--help') return console.log(usage);
   if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
+  if (command === 'project') return (await import('./device.ts')).project(args);
+  if (
+    command === 'connect' &&
+    (!args.length || (args[0].startsWith('-') && args[0] !== '--driver'))
+  )
+    return (await import('./device.ts')).device(args);
   if (command === 'connect' && args.length === 1)
     return (await import('./connector.ts')).connect(args[0]);
   if (command === 'connect' && args.length === 3 && args[0] === '--driver')

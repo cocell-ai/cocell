@@ -14,7 +14,7 @@ export function token(key: 'COCELL_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_TOKE
   return value;
 }
 
-export function dial(path: string, credential = token()) {
+export function connectionOptions(path: string) {
   const url = new URL(path, process.env.COCELL_URL ?? 'ws://127.0.0.1:7310');
   if (
     url.protocol !== 'wss:' &&
@@ -25,8 +25,13 @@ export function dial(path: string, credential = token()) {
   const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
   if ((cert || key) && (!cert || !key || url.protocol !== 'wss:'))
     throw new Error('Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY with a wss:// URL');
+  return { url, tls: cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : {} };
+}
+
+export function dial(path: string, credential = token()) {
+  const { url, tls } = connectionOptions(path);
   const socket = new WebSocket(url, {
-    ...(cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : {}),
+    ...tls,
     headers: { Authorization: 'Bearer ' + credential },
     handshakeTimeout: 8000,
     perMessageDeflate: false,

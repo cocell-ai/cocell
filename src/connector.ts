@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { dial, token, validName } from './transport.ts';
-import { host } from './drivers/host.ts';
+import { host, hostProjects } from './drivers/host.ts';
 import { cellbox } from './drivers/cellbox.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 
@@ -101,18 +101,37 @@ async function launch(
 export function connect(file: string, mode = 'host') {
   if (mode !== 'host' && mode !== 'cellbox') throw new Error('Expected --driver host or cellbox');
   const credential = token('COCELL_DEVICE_TOKEN');
-  const contents = readFileSync(file, 'utf8');
-  let config;
-  try {
-    config = JSON.parse(contents);
-  } catch {
-    throw new Error('Invalid Connector JSON');
-  }
+  function readConfig() {
+    const contents = readFileSync(file, 'utf8');
+    let config;
+    try {
+      config = JSON.parse(contents);
+    } catch {
+      throw new Error('Invalid Connector JSON');
+    }
 
+    return config;
+  }
+  const config = readConfig();
   if (!validName(config?.device)) throw new Error('Expected device name');
   const device = config.device;
-  const driver =
-    mode === 'host' ? host(config.projects) : cellbox(config.commands, config.projects);
+  if (mode === 'cellbox')
+    return runConnector(device, credential, cellbox(config.commands, config.projects), 15000);
+  const initial = hostProjects(config.projects);
+  const reload = typeof file === 'string' && statSync(file).isFile();
+  return runConnector(
+    device,
+    credential,
+    host(() => {
+      if (!reload) return initial;
+      const next = readConfig();
+      if (next.device !== device) throw new Error('Restart to change device name');
+      return hostProjects(next.projects);
+    }),
+  );
+}
+
+export function runConnector(device: string, credential: string, driver: Driver, interval = 1000) {
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
@@ -135,12 +154,13 @@ export function connect(file: string, mode = 'host') {
         last = registration;
       } catch (error) {
         if (connection.readyState !== WebSocket.OPEN) return;
-        console.error(error instanceof DriverError ? error.message : 'Project discovery failed');
+        if (last !== '[]')
+          console.error(error instanceof DriverError ? error.message : 'Project discovery failed');
         projects.clear();
         if (last !== '[]') connection.send('[]');
         last = '[]';
       }
-      refresh = setTimeout(publish, 15000);
+      refresh = setTimeout(publish, interval);
     }
     const sessions = new Set<WebSocket>();
     control.once('unexpected-response', (_, response) => {

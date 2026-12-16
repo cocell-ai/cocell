@@ -6,10 +6,14 @@ import type { Readable } from 'node:stream';
 import { validName } from '../transport.ts';
 import { commands, DriverError, type Driver, type IO, type Project } from './driver.ts';
 
-export function host(items: unknown): Driver {
+export function host(load: () => Project[]): Driver {
   if (process.platform === 'win32')
     throw new Error('Connector requires POSIX process groups. Use WSL on Windows.');
-  if (!Array.isArray(items) || !items.length) throw new Error('Expected projects');
+  return { supportsPty: true, list: async () => load(), exec };
+}
+
+export function hostProjects(items: unknown) {
+  if (!Array.isArray(items)) throw new Error('Expected projects');
   const projects = new Map<string, Project>();
   for (const item of items) {
     if (
@@ -23,7 +27,7 @@ export function host(items: unknown): Driver {
     if (!statSync(cwd).isDirectory()) throw new Error('Expected a project directory');
     projects.set(item.name, { name: item.name, cwd, commands: commands(item.commands) });
   }
-  return { supportsPty: true, list: async () => [...projects.values()], exec };
+  return [...projects.values()];
 }
 
 const exec: Driver['exec'] = async ({ cwd }, path, args, io) => {
