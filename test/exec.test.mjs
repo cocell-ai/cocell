@@ -1,0 +1,202 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { spawn as pty } from 'node-pty';
+
+const cli = resolve('dist/cli.js');
+const admin = resolve('scripts/device-tokens.mjs');
+const exec = promisify(execFile);
+async function eventually(check) {
+  const until = Date.now() + 6000;
+  while (!(await check())) {
+    if (Date.now() > until) assert.fail('Condition not met: ' + check);
+    await delay(50);
+  }
+}
+async function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'cocell-'));
+  const portProbe = createServer().listen(0, '127.0.0.1');
+  await once(portProbe, 'listening');
+  const port = String(portProbe.address().port);
+  await new Promise((r) => portProbe.close(r));
+  const env = {
+    HOME: dir,
+    PATH: process.env.PATH,
+    COCELL_PORT: port,
+    COCELL_URL: 'ws://127.0.0.1:' + port,
+    COCELL_TOKEN: randomBytes(32).toString('hex'),
+  };
+  const opts = { cwd: dir, env, timeout: 8000 };
+  const tokens = join(dir, 'tokens.json');
+  const manage = (...args) => exec(process.execPath, [admin, '--file', tokens, ...args], opts);
+  const run = (...args) => exec(process.execPath, [cli, ...args], opts);
+  const children = new Set();
+  function start(args, overrides = {}) {
+    const p = spawn(process.execPath, [cli, ...args], { cwd: dir, env: { ...env, ...overrides } });
+    children.add(p);
+    p.done = once(p, 'close').then(([code]) => {
+      children.delete(p);
+      return code;
+    });
+    return p;
+  }
+  t.after(async () => {
+    for (const p of children) p.kill();
+    await Promise.all([...children].map((p) => p.done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  async function issue(action) {
+    const out = join(dir, action);
+    await manage(action, 'dev', '--out', out);
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+    return readFileSync(out, 'utf8').trim();
+  }
+  const key = await issue('issue');
+  const server = start(['serve'], { COCELL_DEVICE_TOKENS_FILE: tokens });
+  const listed = async () => JSON.parse((await run('list')).stdout).length;
+  await eventually(async () => {
+    try {
+      return (await listed()) === 0;
+    } catch (e) {
+      if (!e.stderr?.includes('ECONNREFUSED')) throw e;
+      return false;
+    }
+  });
+  function connect(secret) {
+    const p = start(['connect', '--device', 'dev', '--token', '-']);
+    p.stdin.end(secret);
+    return p;
+  }
+  const connector = connect(key);
+  return { run, start, manage, connect, issue, connector, server, listed, env, key, dir };
+}
+
+test(
+  'registration, pipe forwarding, authorization, rotation and live revocation',
+  { timeout: 30000 },
+  async (t) => {
+    const { run, start, manage, connect, issue, connector, listed, env, key, dir } =
+      await fixture(t);
+    await run(
+      'project',
+      'add',
+      '.',
+      '--name',
+      'app',
+      '--command',
+      'cat=/bin/cat',
+      '--command',
+      'sh=/bin/sh',
+    );
+    await eventually(async () => (await listed()) === 1);
+    assert.equal(await start(['list'], { COCELL_TOKEN: key }).done, 1);
+    assert.equal(await connect(env.COCELL_TOKEN).done, 1);
+    await assert.rejects(run('exec', 'dev/app', '--', 'other'));
+    const pipe = start(['exec', 'dev/app', '--', 'cat']);
+    const bytes = randomBytes(2 << 20),
+      chunks = [];
+    pipe.stdout.on('data', (b) => chunks.push(b));
+    pipe.stdin.end(bytes);
+    assert.equal(await pipe.done, 0);
+    assert.deepEqual(Buffer.concat(chunks), bytes);
+    await assert.rejects(
+      run(
+        'exec',
+        'dev/app',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s" "$1"; echo error >&2; exit 23',
+        'sh',
+        'a b&c',
+      ),
+      (e) => e.code === 23 && e.stdout === 'a b&c' && e.stderr === 'error\n',
+    );
+    await run('project', 'remove', 'app');
+    await eventually(async () => (await listed()) === 0);
+    assert(statSync(dir).isDirectory());
+    await run(
+      'project',
+      'add',
+      '.',
+      '--name',
+      'app',
+      '--command',
+      'pwd=/bin/pwd',
+      '--command',
+      'sh=/bin/sh',
+    );
+    await eventually(async () => (await listed()) === 1);
+    await assert.rejects(manage('issue', 'dev', '--out', join(dir, 'duplicate')));
+    const active = start(['exec', 'dev/app', '--', 'sh', '-c', 'echo $$; exec /bin/sleep 30']);
+    const [pid] = await once(active.stdout, 'data');
+    const next = await issue('rotate');
+    assert.notEqual(await active.done, 0);
+    await eventually(() => {
+      try {
+        process.kill(Number(pid), 0);
+        return false;
+      } catch (e) {
+        return e.code === 'ESRCH';
+      }
+    });
+    await eventually(async () => (await listed()) === 0);
+    assert.equal(await connector.done, 1);
+    assert.equal(await connect(key).done, 1);
+    const updated = connect(next);
+    await eventually(async () => (await listed()) === 1);
+    assert.equal((await run('exec', 'dev/app', '--', 'pwd')).stdout.trim(), dir);
+    await manage('revoke', 'dev');
+    await eventually(async () => (await listed()) === 0);
+    assert.equal(await updated.done, 1);
+    assert.equal((await manage('list')).stdout, '');
+  },
+);
+
+test('Host PTY receives size changes, Ctrl+C and exit status', { timeout: 15000 }, async (t) => {
+  const { run, listed, env, dir } = await fixture(t);
+  await run('project', 'add', '.', '--name', 'app', '--command', 'sh=/bin/sh');
+  await eventually(async () => (await listed()) === 1);
+  const term = pty(
+    process.execPath,
+    [
+      cli,
+      'exec',
+      '-it',
+      'dev/app',
+      '--',
+      'sh',
+      '-c',
+      'test -t 0 && test -t 1 && test -t 2 || exit 99; stty size; trap "stty size" WINCH; echo READY; while :; do read line; done',
+    ],
+    { env, cwd: dir, cols: 91, rows: 32 },
+  );
+  let output = '',
+    exited = false;
+  term.onData((data) => {
+    output += data;
+  });
+  const done = new Promise((resolve) =>
+    term.onExit((e) => {
+      exited = true;
+      resolve(e.exitCode);
+    }),
+  );
+  t.after(() => {
+    if (!exited) term.kill();
+  });
+  await eventually(() => output.includes('READY'));
+  assert.match(output, /32 91/);
+  term.resize(121, 44);
+  await eventually(() => output.includes('44 121'));
+  term.write('\x03');
+  assert.equal(await done, 130);
+});

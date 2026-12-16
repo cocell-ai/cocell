@@ -35,6 +35,7 @@ const exec: Driver['exec'] = async ({ cwd }, path, args, io) => {
   delete env.COCELL_TOKEN;
   delete env.COCELL_DEVICE_TOKEN;
   delete env.COCELL_DEVICE_TOKENS;
+  delete env.COCELL_DEVICE_TOKENS_FILE;
   delete env.COCELL_CLIENT_CERT;
   delete env.COCELL_CLIENT_KEY;
   delete env.CELLBOX_TOKEN;

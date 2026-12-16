@@ -12,7 +12,8 @@
     "build": "tsc && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "cocell": "node src/cli.ts",
-    "install:cli": "pnpm build && node scripts/install-cli.mjs"
+    "install:cli": "pnpm build && node scripts/install-cli.mjs",
+    "test": "pnpm build && node --test test/*.test.mjs"
   },
   "dependencies": {
     "node-pty": "1.1.0",

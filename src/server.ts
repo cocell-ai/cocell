@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
+import { readPrivate } from './config.ts';
 import { token, validName, validToken } from './transport.ts';
 
 interface Project {
@@ -13,13 +14,11 @@ interface Device {
   clients: Set<WebSocket>;
 }
 
-function deviceTokens(operator: string) {
-  const invalid = new Error(
-    'Set COCELL_DEVICE_TOKENS to a JSON object of device names and distinct tokens',
-  );
+export function parseDeviceTokens(raw: string, operator?: string) {
+  const invalid = new Error('Expected a JSON object of device names and distinct tokens');
   let config;
   try {
-    config = JSON.parse(process.env.COCELL_DEVICE_TOKENS ?? '');
+    config = JSON.parse(raw);
   } catch {
     throw invalid;
   }
@@ -31,7 +30,6 @@ function deviceTokens(operator: string) {
     tokens.set(device, value);
     used.add(value);
   }
-  if (!tokens.size) throw invalid;
   return tokens;
 }
 
@@ -63,7 +61,16 @@ function parseProjects(raw: string) {
 
 export function serve() {
   const operator = token();
-  const credentials = deviceTokens(operator);
+  const file = process.env.COCELL_DEVICE_TOKENS_FILE;
+  if (file && process.env.COCELL_DEVICE_TOKENS !== undefined)
+    throw new Error('Select either COCELL_DEVICE_TOKENS or COCELL_DEVICE_TOKENS_FILE');
+  function loadTokens() {
+    return parseDeviceTokens(
+      (file ? readPrivate(file) : process.env.COCELL_DEVICE_TOKENS) ?? '',
+      operator,
+    );
+  }
+  let credentials = loadTokens();
   const devices = new Map<string, Device>();
   const waiting = new Map<string, { device: Device; client: WebSocket }>();
   const server = new WebSocketServer({
@@ -84,6 +91,32 @@ export function serve() {
     },
   });
 
+  // A changed device secret invalidates control and data sockets, including
+  // connections still waiting for their first registration message.
+  const identities = new WeakMap<WebSocket, string>();
+  if (file) {
+    let failed = false;
+    const refresh = setInterval(() => {
+      let next: Map<string, string>;
+      try {
+        next = loadTokens();
+        if (failed) console.error('Device token file recovered');
+        failed = false;
+      } catch {
+        if (!failed)
+          console.error('Device token file unavailable or invalid. Device access suspended.');
+        failed = true;
+        next = new Map();
+      }
+      for (const socket of server.clients) {
+        const id = identities.get(socket);
+        if (id && credentials.get(id) !== next.get(id)) socket.terminate();
+      }
+      credentials = next;
+    }, 1000);
+    server.once('close', () => clearInterval(refresh));
+  }
+
   const alive = new WeakSet<WebSocket>();
   const heartbeat = setInterval(() => {
     for (const socket of server.clients) {
@@ -97,6 +130,7 @@ export function serve() {
     alive.add(socket);
     socket.on('pong', () => alive.add(socket));
     const [, route, id, target, name] = req.url!.split('/');
+    if (route === 'register' || route === 'attach') identities.set(socket, id);
     if (route === 'list') {
       const items = Array.from(devices, ([device, host]) =>
         Array.from(host.projects, ([project, info]) => ({ device, project, ...info })),

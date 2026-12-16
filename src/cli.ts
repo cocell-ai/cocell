@@ -7,7 +7,8 @@ cocell connect [--driver host|cellbox] CONFIG.json
 cocell list
 cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
-serve    Set COCELL_TOKEN and COCELL_DEVICE_TOKENS (JSON map of device names to distinct tokens).
+serve    Set COCELL_TOKEN and either COCELL_DEVICE_TOKENS (JSON) or COCELL_DEVICE_TOKENS_FILE
+         (private JSON file, reloaded every second). Map each device name to a distinct token.
 connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
 The default device is local. Use the exact device name configured by the server.
 With no URL override, use the address and TLS paths from client.env when available.
