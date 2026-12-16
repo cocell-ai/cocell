@@ -1,5 +1,10 @@
 {
-  "name": "co-cell",
+  "name": "@cocell/cli",
+  "version": "0.1.0",
+  "files": [
+    "dist/*.js",
+    "dist/drivers/*.js"
+  ],
   "private": true,
   "type": "module",
   "engines": {
@@ -13,11 +18,14 @@
     "typecheck": "tsc --noEmit",
     "cocell": "node src/cli.ts",
     "install:cli": "pnpm build && node scripts/install-cli.mjs",
-    "test": "pnpm build && node --test test/*.test.mjs"
+    "test": "pnpm build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
   },
   "dependencies": {
-    "node-pty": "1.1.0",
     "ws": "^8.23.2"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
