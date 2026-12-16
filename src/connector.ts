@@ -1,0 +1,164 @@
+import { readFileSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
+import { WebSocket } from 'ws';
+import { dial, token, validName } from './transport.ts';
+import { host } from './drivers/host.ts';
+import { cellbox } from './drivers/cellbox.ts';
+import { DriverError, type Driver, type Project } from './drivers/driver.ts';
+
+async function launch(
+  socket: WebSocket,
+  driver: Driver,
+  project: Project,
+  path: string,
+  raw: string,
+) {
+  let args;
+  try {
+    args = JSON.parse(raw);
+    if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
+      throw new Error();
+    }
+  } catch {
+    return socket.close(1008, 'Invalid command arguments');
+  }
+
+  const controller = new AbortController();
+  const stdin = new PassThrough();
+  socket.once('close', () => controller.abort('SIGTERM'));
+  socket.on('message', (data: Buffer, binary) => {
+    if (binary) {
+      if (stdin.writable && !stdin.write(data)) {
+        socket.pause();
+        stdin.once('drain', () => socket.resume());
+      }
+      return;
+    }
+    const control = data.toString();
+    if (control === 'eof') stdin.end();
+    else if (control === 'SIGINT' || control === 'SIGTERM') controller.abort(control);
+    else socket.close(1008, 'Invalid control');
+  });
+  function output(fd: 1 | 2, chunk: Buffer) {
+    return new Promise<void>((resolve) => {
+      if (socket.readyState !== WebSocket.OPEN) return resolve();
+      socket.send(Buffer.concat([Buffer.from([fd]), chunk]), (err) => {
+        if (err) socket.terminate();
+        resolve();
+      });
+    });
+  }
+  let code;
+  try {
+    code = await driver.exec(project, path, args, { stdin, output, signal: controller.signal });
+  } catch (error) {
+    controller.abort('SIGTERM');
+    const message = error instanceof DriverError ? error.message : 'Execution failed';
+    await output(2, Buffer.from(message + '\n'));
+    code = 125;
+  } finally {
+    stdin.destroy();
+    socket.resume();
+  }
+  if (socket.readyState === WebSocket.OPEN) socket.send(String(code));
+}
+
+export function connect(file: string, mode = 'host') {
+  if (mode !== 'host' && mode !== 'cellbox') throw new Error('Expected --driver host or cellbox');
+  const credential = token('COCELL_DEVICE_TOKEN');
+  const contents = readFileSync(file, 'utf8');
+  let config;
+  try {
+    config = JSON.parse(contents);
+  } catch {
+    throw new Error('Invalid Connector JSON');
+  }
+
+  if (!validName(config?.device)) throw new Error('Expected device name');
+  const device = config.device;
+  const driver =
+    mode === 'host' ? host(config.projects) : cellbox(config.commands, config.projects);
+  let stopping = false;
+  let control: WebSocket;
+  let retry: NodeJS.Timeout;
+  let delay = 500;
+  function register() {
+    const connection = dial('/register/' + device, credential);
+    control = connection;
+    let projects = new Map<string, Project>();
+    let refresh: NodeJS.Timeout;
+    let last = '';
+    async function publish() {
+      try {
+        const items = await driver.list();
+        if (connection.readyState !== WebSocket.OPEN) return;
+        projects = new Map(items.map((p) => [p.name, p]));
+        const registration = JSON.stringify(
+          items.map(({ name, cwd, commands }) => ({ name, cwd, commands: [...commands.keys()] })),
+        );
+        if (last !== registration) connection.send(registration);
+        last = registration;
+      } catch (error) {
+        if (connection.readyState !== WebSocket.OPEN) return;
+        console.error(error instanceof DriverError ? error.message : 'Project discovery failed');
+        projects.clear();
+        if (last !== '[]') connection.send('[]');
+        last = '[]';
+      }
+      refresh = setTimeout(publish, 15000);
+    }
+    const sessions = new Set<WebSocket>();
+    control.once('unexpected-response', (_, response) => {
+      if (response.statusCode === 401 || response.statusCode === 403) {
+        console.error('Connector authentication rejected');
+        process.exitCode = 1;
+        stopping = true;
+      }
+      response.destroy();
+      control.terminate();
+    });
+    control.on('open', () => {
+      void publish();
+      delay = 500;
+    });
+    control.on('message', (raw) => {
+      let request;
+      try {
+        request = JSON.parse(raw.toString());
+      } catch {
+        return control.terminate();
+      }
+      const project = projects.get(request?.project);
+      const command = project?.commands.get(request?.name);
+      if (!validName(request?.ticket)) return control.terminate();
+      const socket = dial('/attach/' + device + '/' + request.ticket, credential);
+      sessions.add(socket);
+      socket.once('close', () => sessions.delete(socket));
+      socket.once('message', (data) => {
+        if (!project || !command) return socket.close(1008, 'Project unavailable');
+        void launch(socket, driver, project, command, data.toString());
+      });
+    });
+    control.on('close', (code, reason) => {
+      clearTimeout(refresh);
+      for (const socket of sessions) socket.terminate();
+      if (stopping) return;
+      if (code === 1008) {
+        console.error(reason.toString());
+        process.exitCode = 1;
+        return;
+      }
+      console.error('Disconnected, retrying in', delay, 'ms');
+      retry = setTimeout(register, delay);
+      delay = Math.min(delay * 2, 15000);
+    });
+  }
+  register();
+  function shutdown() {
+    stopping = true;
+    clearTimeout(retry);
+    control.terminate();
+  }
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}

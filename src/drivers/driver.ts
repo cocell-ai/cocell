@@ -1,0 +1,41 @@
+import { isAbsolute } from 'node:path';
+import type { PassThrough } from 'node:stream';
+import { validName } from '../transport.ts';
+
+export interface Project {
+  name: string;
+  cwd: string;
+  commands: Map<string, string>;
+  generation?: number;
+}
+
+export interface IO {
+  stdin: PassThrough;
+  output(fd: 1 | 2, chunk: Buffer): Promise<void>;
+  signal: AbortSignal;
+}
+
+export interface Driver {
+  list(): Promise<Project[]>;
+  exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
+}
+
+export function commands(items: unknown) {
+  if (!Array.isArray(items) || !items.length) throw new Error('Expected commands');
+  const paths = new Map<string, string>();
+  for (const item of items) {
+    if (
+      !validName(item?.name) ||
+      paths.has(item.name) ||
+      typeof item.path !== 'string' ||
+      !isAbsolute(item.path) ||
+      item.path.includes('\0')
+    )
+      throw new Error('Expected unique command name and absolute executable path');
+    paths.set(item.name, item.path);
+  }
+  return paths;
+}
+
+// Only sanitized driver diagnostics may be sent to the caller.
+export class DriverError extends Error {}
