@@ -1,0 +1,5 @@
+apiVersion: v2
+name: cocell
+description: CoCell routing server and Cellbox connector
+version: 0.1.0
+appVersion: "0.1.0"

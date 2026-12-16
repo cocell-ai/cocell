@@ -1,0 +1,10 @@
+{{- if .Values.server.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-wss
+spec:
+  selector: {app: {{ .Release.Name | quote }}}
+  ports:
+    - {name: ws, port: 7310, targetPort: 7310}
+{{- end }}

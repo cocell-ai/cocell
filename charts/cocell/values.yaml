@@ -1,0 +1,20 @@
+# Full image reference including @sha256:<digest>.
+image: ""
+server:
+  enabled: true
+  # Existing Secret containing COCELL_TOKEN and COCELL_DEVICE_TOKENS.
+  secret: server
+connector:
+  enabled: false
+  # Existing Secret containing COCELL_DEVICE_TOKEN and CELLBOX_CLIENT_ID.
+  secret: cellbox-connector
+  # Existing ConfigMap with config.json.
+  configMap: cellbox-config
+  cellboxUrl: ""
+  # Set for a standalone Connector. Combined mode uses loopback.
+  serverUrl: ""
+  # Optional kubernetes.io/tls Secret for mutual TLS.
+  clientTlsSecret: ""
+resources:
+  requests: {cpu: 10m, memory: 48Mi}
+  limits: {memory: 256Mi}
