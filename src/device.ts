@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import {
   accessSync,
   constants,
+  existsSync,
   linkSync,
   mkdirSync,
   readFileSync,
@@ -106,20 +107,32 @@ export function project(args: string[]) {
 }
 
 const service = 'cocell-device.service';
+function serviceCommand() {
+  const entry = realpathSync(process.argv[1]);
+  if (entry.endsWith('/node_modules/@cocell/cli/dist/cli.js')) {
+    // User systemd may not have npm or the active Node version on PATH.
+    const paths = [process.execPath, entry].map((path) => {
+      if (/[\x00-\x1f"\\$]/.test(path)) throw new Error('Unsupported systemd install path');
+      return '"' + path.replaceAll('%', '%%') + '"';
+    });
+    return paths.join(' ') + ' connect';
+  }
+  const bin = join(homedir(), '.local/bin/cocell');
+  if (existsSync(bin) && realpathSync(bin) === entry) return '%h/.local/bin/cocell connect';
+  throw new Error('Run the installed cocell CLI for background mode');
+}
+
 function background(settings: object) {
   if (process.platform !== 'linux')
     throw new Error(
       'Background mode requires Linux user systemd. Use foreground connect on other systems.',
     );
-  const bin = join(homedir(), '.local/bin/cocell');
-  if (realpathSync(bin) !== realpathSync(process.argv[1]))
-    throw new Error('Run the installed cocell CLI for background mode');
   const unit = join(dirname(configDir), 'systemd/user', service);
   const contents = `[Unit]
 Description=CoCell Host Connector
 
 [Service]
-ExecStart=%h/.local/bin/cocell connect
+ExecStart=${serviceCommand()}
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=1

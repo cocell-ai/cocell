@@ -95,7 +95,7 @@ function interactive(
   try {
     pty = createRequire(import.meta.url)('node-pty');
   } catch {
-    throw new DriverError('Host PTY unavailable. Rebuild node-pty on the Connector host.');
+    throw new DriverError('Host PTY unavailable. Install or rebuild node-pty on the Connector host.');
   }
   const term = pty.spawn(path, args, {
     cwd,

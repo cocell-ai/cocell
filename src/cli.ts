@@ -1,28 +1,31 @@
 #!/usr/bin/env node
-const usage = `cocell serve
-cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background]
-cocell project add DIR [--name NAME] [--command NAME=/absolute/path ...]
-cocell project remove NAME
-cocell connect [--driver host|cellbox] CONFIG.json
-cocell list
-cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
+import { readFileSync } from 'node:fs';
 
-serve    Set COCELL_TOKEN and either COCELL_DEVICE_TOKENS (JSON) or COCELL_DEVICE_TOKENS_FILE
-         (private JSON file, reloaded every second). Map each device name to a distinct token.
-connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
-The default device is local. Use the exact device name configured by the server.
-With no URL override, use the address and TLS paths from client.env when available.
---background saves private device settings and enables the Linux systemd user service.
-project  Managed Host projects reload automatically. Default command is pwd only.
-An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
-list/exec  Set COCELL_TOKEN for operator access.
+const clientHelp = `list/exec  Set COCELL_TOKEN for operator access.
 With no client variables set, list and exec read ~/.config/cocell/client.env
 (or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and COCELL_TOKEN
 there, plus both TLS file paths if required. Any client variable disables this file.
 Set COCELL_URL for a remote server (wss://).
-For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.
+For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.`;
+const help = new Map([
+  [
+    'serve',
+    `cocell serve
 
--it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
+serve    Set COCELL_TOKEN and either COCELL_DEVICE_TOKENS (JSON) or COCELL_DEVICE_TOKENS_FILE
+         (private JSON file, reloaded every second). Map each device name to a distinct token.
+Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
+  ],
+  [
+    'connect',
+    `cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background]
+cocell connect [--driver host|cellbox] CONFIG.json
+
+connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
+The default device is local. Use the exact device name configured by the server.
+With no URL override, use the address and TLS paths from client.env when available.
+--background saves private device settings and enables the Linux systemd user service.
+An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
 Host CONFIG.json (default)
 {
   "device": "laptop",
@@ -41,14 +44,48 @@ Set CELLBOX_URL, CELLBOX_CLIENT_ID and optionally CELLBOX_TOKEN.
 Running Boxes use the default commands unless projects specifies a replacement list
 for that Box ID, e.g. "projects": [{"name":"app","commands":[{"name":"pwd","path":"/bin/pwd"}]}].
 Arguments appear in the Cellbox URL. Send sensitive input on stdin.
-Use cocell connect --driver cellbox CONFIG.json.
+Use cocell connect --driver cellbox CONFIG.json.`,
+  ],
+  [
+    'project',
+    `cocell project add DIR [--name NAME] [--command NAME=/absolute/path ...]
+cocell project remove NAME
 
-Example call
-  cocell exec laptop/app -- pwd`;
+Register existing Host directories. Changes reload automatically.
+Default command is pwd only. Explicit commands replace the default.
+Removing a registration leaves files intact.`,
+  ],
+  [
+    'list',
+    `cocell list
+
+Print online projects as a JSON array of {device, project, cwd, commands}.
+${clientHelp}`,
+  ],
+  [
+    'exec',
+    `cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
+
+Use a device/project and command returned by cocell list. Pass separate arguments.
+Cellbox arguments appear in URLs. Send sensitive input on stdin.
+-it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
+Example: cocell exec laptop/app -- pwd
+${clientHelp}`,
+  ],
+]);
+const usage =
+  [...help.values()].map((text) => text.split('\n\n')[0]).join('\n') +
+  '\ncocell --version\nRun cocell COMMAND --help for details.';
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   if (!command || command === '--help') return console.log(usage);
+  if (command === '--version' && !args.length) {
+    const file = new URL('../package.json', import.meta.url);
+    return console.log(JSON.parse(readFileSync(file, 'utf8')).version);
+  }
+  if (args.length === 1 && args[0] === '--help' && help.has(command))
+    return console.log(help.get(command));
   if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
   if (command === 'project') return (await import('./device.ts')).project(args);
   if (
@@ -67,7 +104,7 @@ async function main() {
     if (args[1] === '--' && args[2])
       return (await import('./client.ts')).exec(args[0], args[2], args.slice(3), tty);
   }
-  throw new Error(usage);
+  throw new Error(help.get(command) ?? usage);
 }
 
 main().catch((error) => {

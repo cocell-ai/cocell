@@ -1,0 +1,79 @@
+{{- $server := .Values.server }}
+{{- $connector := .Values.connector }}
+{{- if not (or $server.enabled $connector.enabled) }}
+{{- fail "Enable server or connector" }}
+{{- end }}
+{{- if not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" .Values.image) }}
+{{- fail "Set image to a repository pinned by sha256 digest" }}
+{{- end }}
+{{- if and $connector.enabled (not $server.enabled) (not (hasPrefix "wss://" $connector.serverUrl)) }}
+{{- fail "Set connector.serverUrl to a wss:// origin in standalone mode" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: {{ .Release.Name | quote }}}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name | quote }}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        {{- if $server.enabled }}
+        - name: server
+          {{- include "cocell.container" . | nindent 10 }}
+          args: ["serve"]
+          env:
+            - {name: COCELL_BIND, value: "0.0.0.0"}
+          envFrom:
+            - secretRef:
+                name: {{ $server.secret | quote }}
+          readinessProbe:
+            exec:
+              command: ["node", "-e", "require('node:net').connect(7310,'127.0.0.1').on('connect',()=>process.exit(0))"]
+            timeoutSeconds: 3
+        {{- end }}
+        {{- if $connector.enabled }}
+        - name: cellbox-connector
+          {{- include "cocell.container" . | nindent 10 }}
+          args: ["connect", "--driver", "cellbox", "/config/config.json"]
+          env:
+            - name: CELLBOX_URL
+              value: {{ required "Set connector.cellboxUrl" $connector.cellboxUrl | quote }}
+            {{- if not $server.enabled }}
+            - name: COCELL_URL
+              value: {{ $connector.serverUrl | quote }}
+            {{- end }}
+            {{- if $connector.clientTlsSecret }}
+            - {name: COCELL_CLIENT_CERT, value: /tls/tls.crt}
+            - {name: COCELL_CLIENT_KEY, value: /tls/tls.key}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ $connector.secret | quote }}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            {{- if $connector.clientTlsSecret }}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $connector.configMap | quote }}
+        {{- if $connector.clientTlsSecret }}
+        - name: tls
+          secret:
+            secretName: {{ $connector.clientTlsSecret | quote }}
+        {{- end }}
+        {{- end }}

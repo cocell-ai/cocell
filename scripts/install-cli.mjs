@@ -34,7 +34,7 @@ const binaries = existsSync(join(native, 'build/Release/pty.node'))
 for (const part of ['package.json', 'LICENSE', 'lib', binaries]) {
   cpSync(join(native, part), join(release, native, part), { recursive: true });
 }
-writeFileSync(join(release, 'package.json'), '{"type":"module"}\n');
+cpSync('package.json', join(release, 'package.json'));
 const entry = join(release, 'dist', 'cli.js');
 const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);
 writeFileSync(entry, code);
