@@ -3,7 +3,6 @@ import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { dial, token, validName } from './transport.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { cellbox } from './drivers/cellbox.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 
 function terminalSize(value: unknown): TerminalSize {
@@ -99,7 +98,7 @@ async function launch(
 }
 
 export function connect(file: string, mode = 'host') {
-  if (mode !== 'host' && mode !== 'cellbox') throw new Error('Expected --driver host or cellbox');
+  if (mode !== 'host') throw new Error('Only the host driver is supported. Use cellbox exec from a registered project.');
   const credential = token('COCELL_DEVICE_TOKEN');
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
@@ -115,8 +114,6 @@ export function connect(file: string, mode = 'host') {
   const config = readConfig();
   if (!validName(config?.device)) throw new Error('Expected device name');
   const device = config.device;
-  if (mode === 'cellbox')
-    return runConnector(device, credential, cellbox(config.commands, config.projects), 15000);
   const initial = hostProjects(config.projects);
   const reload = typeof file === 'string' && statSync(file).isFile();
   return runConnector(

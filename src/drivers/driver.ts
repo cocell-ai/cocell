@@ -6,7 +6,6 @@ export interface Project {
   name: string;
   cwd: string;
   commands: Map<string, string>;
-  generation?: number;
 }
 
 export interface TerminalSize {

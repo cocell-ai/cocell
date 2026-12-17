@@ -19,7 +19,7 @@ Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   [
     'connect',
     `cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background]
-cocell connect [--driver host|cellbox] CONFIG.json
+cocell connect [--driver host] CONFIG.json
 
 connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
 The default device is local. Use the exact device name configured by the server.
@@ -34,17 +34,7 @@ Host CONFIG.json (default)
     { "name": "api", "cwd": "./api", "commands": [{ "name": "cat", "path": "/bin/cat" }] }
   ]
 }
-Relative directories resolve from the Connector's working directory.
-Cellbox CONFIG.json
-{
-  "device": "cluster",
-  "commands": [{ "name": "pwd", "path": "/bin/pwd" }]
-}
-Set CELLBOX_URL, CELLBOX_CLIENT_ID and optionally CELLBOX_TOKEN.
-Running Boxes use the default commands unless projects specifies a replacement list
-for that Box ID, e.g. "projects": [{"name":"app","commands":[{"name":"pwd","path":"/bin/pwd"}]}].
-Arguments appear in the Cellbox URL. Send sensitive input on stdin.
-Use cocell connect --driver cellbox CONFIG.json.`,
+Relative directories resolve from the Connector's working directory.`,
   ],
   [
     'project',
@@ -67,7 +57,6 @@ ${clientHelp}`,
     `cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
 Use a device/project and command returned by cocell list. Pass separate arguments.
-Cellbox arguments appear in URLs. Send sensitive input on stdin.
 -it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
 Example: cocell exec laptop/app -- pwd
 ${clientHelp}`,
