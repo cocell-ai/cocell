@@ -1,20 +1,33 @@
-# Full image reference including @sha256:<digest>.
+# Routing server image pinned by digest.
 image: ""
 server:
   enabled: true
-  # Existing Secret containing COCELL_TOKEN and COCELL_DEVICE_TOKENS.
   secret: server
 connector:
   enabled: false
-  # Existing Secret containing COCELL_DEVICE_TOKEN and CELLBOX_CLIENT_ID.
-  secret: cellbox-connector
-  # Existing ConfigMap with config.json.
-  configMap: cellbox-config
-  cellboxUrl: ""
-  # Set for a standalone Connector. Combined mode uses loopback.
+  # Shared Host runtime (co-cell-agents), pinned by digest.
+  image: ""
+  device: ""
+  # COCELL_DEVICE_TOKEN, CELLBOX_CLIENT_ID and model settings.
+  secret: agent-connector
   serverUrl: ""
-  # Optional kubernetes.io/tls Secret for mutual TLS.
   clientTlsSecret: ""
+  cellboxUrl: ""
+  # Pre-provisioned, writable by UID 11000. Never share this claim with a Box.
+  homeClaim: ""
+  # Optional same-container tools. Policy ConfigMap contains policy.json and
+  # config.json (toolSubject, toolHomes). The claim has one 0700 directory
+  # per tool owned by its UID:GID. Grants are shared by this connector.
+  tools:
+    policyConfigMap: ""
+    credentialsClaim: ""
+    readOnly: false
+  # Each claim must bind the same directory as its Box's dedicated workspace volume.
+  # - {name: app, box: app-box, volumeId: app-data, claim: app-workspace}
+  projects: []
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {memory: 4Gi}
 resources:
   requests: {cpu: 10m, memory: 48Mi}
   limits: {memory: 256Mi}

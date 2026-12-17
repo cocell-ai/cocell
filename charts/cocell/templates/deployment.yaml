@@ -3,7 +3,7 @@
 {{- if not (or $server.enabled $connector.enabled) }}
 {{- fail "Enable server or connector" }}
 {{- end }}
-{{- if not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" .Values.image) }}
+{{- if and $server.enabled (not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" .Values.image)) }}
 {{- fail "Set image to a repository pinned by sha256 digest" }}
 {{- end }}
 {{- if and $connector.enabled (not $server.enabled) (not (hasPrefix "wss://" $connector.serverUrl)) }}
@@ -45,11 +45,19 @@ spec:
             timeoutSeconds: 3
         {{- end }}
         {{- if $connector.enabled }}
-        - name: cellbox-connector
-          {{- include "cocell.container" . | nindent 10 }}
-          args: ["connect", "--driver", "cellbox", "/config/config.json"]
+        {{- if not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" $connector.image) }}
+        {{- fail "Set connector.image to the shared runtime pinned by digest" }}
+        {{- end }}
+        - name: agent
+          {{- include "cocell.container" (dict "Values" $connector "agent" true) | nindent 10 }}
+          {{- if $connector.tools.policyConfigMap }}
+          workingDir: /
+          command: ["/sbin/tini", "-g", "--", "/usr/local/bin/cellbox-tools", "run-agent"]
+          {{- end }}
+          args: ["connect", "/config/config.json"]
           env:
-            - name: CELLBOX_URL
+            - {name: CELLBOX_PROJECTS_FILE, value: /config/config.json}
+            - name: CELLBOX_API_URL
               value: {{ required "Set connector.cellboxUrl" $connector.cellboxUrl | quote }}
             {{- if not $server.enabled }}
             - name: COCELL_URL
@@ -64,13 +72,43 @@ spec:
                 name: {{ $connector.secret | quote }}
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
+            - {name: home, mountPath: /home/agent}
+            - {name: scratch, mountPath: /tmp}
+            {{- if $connector.tools.policyConfigMap }}
+            - {name: tool-runtime, mountPath: /run/cellbox}
+            - {name: tool-policy, mountPath: /run/cellbox/tool-policy, readOnly: true}
+            - {name: credentials, mountPath: /run/cellbox/credentials, readOnly: {{ $connector.tools.readOnly }}}
+            {{- end }}
+            {{- range $i,$p := $connector.projects }}
+            - {name: project-{{ $i }}, mountPath: {{ printf "/projects/%s" $p.name | quote }}}
+            {{- end }}
             {{- if $connector.clientTlsSecret }}
             - {name: tls, mountPath: /tls, readOnly: true}
             {{- end }}
       volumes:
         - name: config
           configMap:
-            name: {{ $connector.configMap | quote }}
+            name: {{ .Release.Name }}-projects-{{ list $connector.device $connector.projects | toJson | sha256sum | trunc 10 }}
+        - name: home
+          persistentVolumeClaim:
+            claimName: {{ $connector.homeClaim | quote }}
+        {{- if $connector.tools.policyConfigMap }}
+        - name: tool-runtime
+          emptyDir: {}
+        - name: tool-policy
+          configMap:
+            name: {{ $connector.tools.policyConfigMap | quote }}
+        - name: credentials
+          persistentVolumeClaim:
+            claimName: {{ $connector.tools.credentialsClaim | quote }}
+        {{- end }}
+        - name: scratch
+          emptyDir: {}
+        {{- range $i,$p := $connector.projects }}
+        - name: project-{{ $i }}
+          persistentVolumeClaim:
+            claimName: {{ $p.claim | quote }}
+        {{- end }}
         {{- if $connector.clientTlsSecret }}
         - name: tls
           secret:
