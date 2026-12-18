@@ -19,7 +19,7 @@ Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   [
     'connect',
     `cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background]
-cocell connect [--driver host] CONFIG.json
+cocell connect [--driver host|cellbox] CONFIG.json
 
 connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
 The default device is local. Use the exact device name configured by the server.
@@ -40,6 +40,14 @@ Relative directories resolve from the Connector's working directory.`,
     'project',
     `cocell project add DIR [--name NAME] [--command NAME=/absolute/path ...]
 cocell project remove NAME
+cocell project create|complete|archive|restore DEVICE/NAME
+
+Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
+COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
+Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
+Set COCELL_PROJECT_REVISION for new Cellbox projects. Otherwise create Host directories.
+Completion archives idle projects after 24 hours. Archive runs early after completion.
+Only created projects release storage. Restore reactivates an archived or completed project.
 
 Register existing Host directories. Changes reload automatically.
 Default command is pwd only. Explicit commands replace the default.
@@ -76,6 +84,15 @@ async function main() {
   if (args.length === 1 && args[0] === '--help' && help.has(command))
     return console.log(help.get(command));
   if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
+  if (command === 'project' && ['create', 'complete', 'archive', 'restore'].includes(args[0])) {
+    const parts = args[1]?.split('/');
+    if (args.length !== 2 || parts?.length !== 2) throw new Error(help.get('project'));
+    return (await import('./client.ts')).exec(parts[0] + '/cocell-projects', 'project', [
+      args[0],
+      parts[1],
+    ]);
+  }
+  if (command === 'project' && args[0] === 'register') args[0] = 'add';
   if (command === 'project') return (await import('./device.ts')).project(args);
   if (
     command === 'connect' &&

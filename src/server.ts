@@ -6,6 +6,7 @@ import { token, validName, validToken } from './transport.ts';
 interface Project {
   cwd: string;
   commands: string[];
+  internal?: boolean;
 }
 
 interface Device {
@@ -54,7 +55,29 @@ function parseProjects(raw: string) {
       new Set(item.commands).size !== item.commands.length
     )
       return;
-    projects.set(item.name, { cwd: item.cwd, commands: item.commands });
+    const l = item.lifecycle;
+    if (
+      l !== undefined &&
+      (!l ||
+        !['active', 'completed', 'archived', 'pending', 'failed'].includes(l.status) ||
+        typeof l.managed !== 'boolean' ||
+        !(l.completedAt === null || Number.isSafeInteger(l.completedAt)) ||
+        (l.sandbox && (!validName(l.sandbox.box) || !validName(l.sandbox.volumeId))))
+    )
+      return;
+    projects.set(item.name, {
+      cwd: item.cwd,
+      commands: item.commands,
+      internal: item.internal === true || undefined,
+      ...(l && {
+        lifecycle: {
+          status: l.status,
+          managed: l.managed,
+          completedAt: l.completedAt,
+          sandbox: l.sandbox && { box: l.sandbox.box, volumeId: l.sandbox.volumeId, remote: true },
+        },
+      }),
+    });
   }
   return projects;
 }
@@ -134,7 +157,9 @@ export function serve() {
     if (route === 'list') {
       const items = Array.from(devices, ([device, host]) =>
         Array.from(host.projects, ([project, info]) => ({ device, project, ...info })),
-      ).flat();
+      )
+        .flat()
+        .filter((p) => !p.internal);
       socket.send(JSON.stringify(items));
       return socket.close();
     }

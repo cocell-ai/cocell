@@ -6,6 +6,13 @@ export interface Project {
   name: string;
   cwd: string;
   commands: Map<string, string>;
+  internal?: boolean;
+  lifecycle?: {
+    managed: boolean;
+    status: 'active' | 'completed' | 'archived' | 'pending' | 'failed';
+    completedAt: number | null;
+    sandbox?: { box: string; volumeId: string; remote: true };
+  };
 }
 
 export interface TerminalSize {

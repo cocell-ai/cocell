@@ -1,3 +1,4 @@
+import { lifecycle } from './projects.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
@@ -98,7 +99,19 @@ async function launch(
 }
 
 export function connect(file: string, mode = 'host') {
-  if (mode !== 'host') throw new Error('Only the host driver is supported. Use cellbox exec from a registered project.');
+  if (!['host', 'cellbox'].includes(mode)) throw new Error('Expected host or cellbox driver');
+  if (mode === 'cellbox') {
+    if (
+      !process.env.COCELL_PROJECT_DIR ||
+      !process.env.COCELL_PROJECT_REVISION ||
+      !process.env.CELLBOX_CLIENT_ID ||
+      !process.env.CELLBOX_API_URL
+    )
+      throw new Error(
+        'Cellbox requires COCELL_PROJECT_DIR, COCELL_PROJECT_REVISION, CELLBOX_CLIENT_ID and CELLBOX_API_URL',
+      );
+    process.env.CELLBOX_PROJECTS_FILE ??= file;
+  }
   const credential = token('COCELL_DEVICE_TOKEN');
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
@@ -129,6 +142,8 @@ export function connect(file: string, mode = 'host') {
 }
 
 export function runConnector(device: string, credential: string, driver: Driver, interval = 1000) {
+  const dir = process.env.COCELL_PROJECT_DIR;
+  if (dir) driver = lifecycle(device, driver, dir);
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
@@ -145,7 +160,13 @@ export function runConnector(device: string, credential: string, driver: Driver,
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
         const registration = JSON.stringify(
-          items.map(({ name, cwd, commands }) => ({ name, cwd, commands: [...commands.keys()] })),
+          items.map(({ name, cwd, commands, lifecycle, internal }) => ({
+            name,
+            cwd,
+            commands: [...commands.keys()],
+            lifecycle,
+            internal,
+          })),
         );
         if (last !== registration) connection.send(registration);
         last = registration;
