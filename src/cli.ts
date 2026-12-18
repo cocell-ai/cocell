@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 
-const clientHelp = `list/exec  Set COCELL_TOKEN for operator access.
+const clientHelp = `list/exec  Use COCELL_DEVICE_TOKEN for one device or COCELL_TOKEN for operator access.
+The device token takes precedence and allows running programs as the Connector user.
 With no client variables set, list and exec read ~/.config/cocell/client.env
-(or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and COCELL_TOKEN
+(or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and one token
 there, plus both TLS file paths if required. Any client variable disables this file.
 Set COCELL_URL for a remote server (wss://).
 For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.`;
@@ -26,6 +27,7 @@ The default device is local. Use the exact device name configured by the server.
 With no URL override, use the address and TLS paths from client.env when available.
 --background saves private device settings and enables the Linux systemd user service.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
+Project processes inherit the device token and client TLS paths for same-device list and exec.
 Host CONFIG.json (default)
 {
   "device": "laptop",
@@ -50,7 +52,7 @@ Completion archives idle projects after 24 hours. Archive runs early after compl
 Only created projects release storage. Restore reactivates an archived or completed project.
 
 Register existing Host directories. Changes reload automatically.
-Default command is pwd only. Explicit commands replace the default.
+The default alias is pwd. Explicit aliases replace the default. PATH commands remain available.
 Removing a registration leaves files intact.`,
   ],
   [
@@ -64,7 +66,8 @@ ${clientHelp}`,
     'exec',
     `cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
-Use a device/project and command returned by cocell list. Pass separate arguments.
+Use a device/project returned by cocell list. Pass separate arguments.
+Configured command aliases take priority over executables on the Connector PATH.
 -it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
 Example: cocell exec laptop/app -- pwd
 ${clientHelp}`,

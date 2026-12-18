@@ -4,7 +4,13 @@ import { dial, validName, forward } from './transport.ts';
 
 // Select one complete credential set. Never mix saved credentials with a URL override.
 function loadClientConfig() {
-  const keys = ['COCELL_URL', 'COCELL_TOKEN', 'COCELL_CLIENT_CERT', 'COCELL_CLIENT_KEY'];
+  const keys = [
+    'COCELL_URL',
+    'COCELL_TOKEN',
+    'COCELL_DEVICE_TOKEN',
+    'COCELL_CLIENT_CERT',
+    'COCELL_CLIENT_KEY',
+  ];
   if (keys.some((key) => process.env[key] !== undefined)) return;
   const values = clientSettings();
   if (!values) return;

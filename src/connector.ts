@@ -202,7 +202,9 @@ export function runConnector(device: string, credential: string, driver: Driver,
         return control.terminate();
       }
       const project = projects.get(request?.project);
-      const command = project?.commands.get(request?.name);
+      const command =
+        project?.commands.get(request?.name) ??
+        (project && !project.internal && validName(request?.name) ? request.name : undefined);
       if (!validName(request?.ticket)) return control.terminate();
       const socket = dial('/attach/' + device + '/' + request.ticket, credential);
       sessions.add(socket);

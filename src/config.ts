@@ -28,7 +28,7 @@ export function clientSettings() {
   const contents = readPrivate(file);
   if (contents === undefined) return;
   const values = parseEnv(contents);
-  if (!values.COCELL_URL || !values.COCELL_TOKEN)
-    throw new Error('Expected COCELL_URL and COCELL_TOKEN in ' + file);
+  if (!values.COCELL_URL || (!values.COCELL_TOKEN && !values.COCELL_DEVICE_TOKEN))
+    throw new Error('Expected COCELL_URL and COCELL_TOKEN or COCELL_DEVICE_TOKEN in ' + file);
   return values;
 }

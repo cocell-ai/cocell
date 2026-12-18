@@ -28,7 +28,12 @@ export function connectionOptions(path: string) {
   return { url, tls: cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : {} };
 }
 
-export function dial(path: string, credential = token()) {
+export function dial(
+  path: string,
+  credential = token(
+    process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_TOKEN',
+  ),
+) {
   const { url, tls } = connectionOptions(path);
   const socket = new WebSocket(url, {
     ...tls,

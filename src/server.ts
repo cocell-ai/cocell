@@ -50,7 +50,6 @@ function parseProjects(raw: string) {
       typeof item.cwd !== 'string' ||
       !item.cwd ||
       !Array.isArray(item.commands) ||
-      !item.commands.length ||
       !item.commands.every(validName) ||
       new Set(item.commands).size !== item.commands.length
     )
@@ -96,6 +95,7 @@ export function serve() {
   let credentials = loadTokens();
   const devices = new Map<string, Device>();
   const waiting = new Map<string, { device: Device; client: WebSocket }>();
+  const scoped = new WeakMap<import('node:http').IncomingMessage, string>();
   const server = new WebSocketServer({
     host: process.env.COCELL_BIND ?? '127.0.0.1',
     port: Number(process.env.COCELL_PORT ?? 7310),
@@ -109,8 +109,16 @@ export function serve() {
         (route === 'list' && parts.length === 1) || (route === 'open' && parts.length === 4);
       const connector =
         (route === 'register' && parts.length === 2) || (route === 'attach' && parts.length === 3);
-      const expected = cli ? operator : connector ? credentials.get(id) : undefined;
-      return expected !== undefined && req.headers.authorization === 'Bearer ' + expected;
+      const auth = req.headers.authorization;
+      if (cli && auth === 'Bearer ' + operator) return true;
+      if (!cli && !connector) return false;
+      const device = route === 'list'
+        ? [...credentials].find(([, value]) => auth === 'Bearer ' + value)?.[0]
+        : id;
+      if (!device || !credentials.has(device) || auth !== 'Bearer ' + credentials.get(device))
+        return false;
+      scoped.set(req, device);
+      return true;
     },
   });
 
@@ -153,13 +161,14 @@ export function serve() {
     alive.add(socket);
     socket.on('pong', () => alive.add(socket));
     const [, route, id, target, name] = req.url!.split('/');
-    if (route === 'register' || route === 'attach') identities.set(socket, id);
+    const scope = scoped.get(req);
+    if (scope) identities.set(socket, scope);
     if (route === 'list') {
       const items = Array.from(devices, ([device, host]) =>
         Array.from(host.projects, ([project, info]) => ({ device, project, ...info })),
       )
         .flat()
-        .filter((p) => !p.internal);
+        .filter((p) => !p.internal && (!scope || p.device === scope));
       socket.send(JSON.stringify(items));
       return socket.close();
     }
@@ -188,7 +197,8 @@ export function serve() {
     if (route === 'open') {
       const project = target;
       const device = devices.get(id);
-      if (!device?.projects.get(project)?.commands.includes(name))
+      const info = device?.projects.get(project);
+      if (!device || !info || (info.internal && (scope || !info.commands.includes(name))))
         return socket.close(1008, 'Unknown device, project or command');
       const ticket = randomUUID();
       waiting.set(ticket, { device, client: socket });

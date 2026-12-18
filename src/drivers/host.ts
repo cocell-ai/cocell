@@ -25,7 +25,7 @@ export function hostProjects(items: unknown) {
       throw new Error('Expected unique project name and cwd');
     const cwd = realpathSync(item.cwd);
     if (!statSync(cwd).isDirectory()) throw new Error('Expected a project directory');
-    projects.set(item.name, { name: item.name, cwd, commands: commands(item.commands) });
+    projects.set(item.name, { name: item.name, cwd, commands: commands(item.commands === undefined ? [] : item.commands) });
   }
   return [...projects.values()];
 }
@@ -33,11 +33,8 @@ export function hostProjects(items: unknown) {
 const exec: Driver['exec'] = async ({ cwd }, path, args, io) => {
   const env = { ...process.env };
   delete env.COCELL_TOKEN;
-  delete env.COCELL_DEVICE_TOKEN;
   delete env.COCELL_DEVICE_TOKENS;
   delete env.COCELL_DEVICE_TOKENS_FILE;
-  delete env.COCELL_CLIENT_CERT;
-  delete env.COCELL_CLIENT_KEY;
   delete env.CELLBOX_TOKEN;
   if (io.tty) return interactive(path, args, cwd, env, io, io.tty);
   const child = spawn(path, args, { cwd, env, detached: true, stdio: 'pipe' });
