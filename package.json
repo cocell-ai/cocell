@@ -3,12 +3,17 @@
   "version": "0.1.0",
   "files": [
     "dist/*.js",
-    "dist/drivers/*.js"
+    "dist/api.d.ts",
+    "dist/drivers/*.js",
+    "sql/schema.sql"
   ],
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.18"
+  },
+  "exports": {
+    "./api": "./dist/api.js"
   },
   "bin": {
     "cocell": "dist/cli.js"
@@ -22,6 +27,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
+    "postgres": "^3.4.11",
     "ws": "^8.23.2"
   },
   "optionalDependencies": {

@@ -2,6 +2,7 @@
 image: ""
 server:
   enabled: true
+  # COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Apply sql/schema.sql before startup.
   secret: server
 connector:
   enabled: false

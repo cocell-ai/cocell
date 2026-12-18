@@ -32,6 +32,8 @@ export function hostProjects(items: unknown) {
 
 const exec: Driver['exec'] = async ({ cwd }, path, args, io) => {
   const env = { ...process.env };
+  delete env.COCELL_WEB_TOKEN;
+  delete env.COCELL_DATABASE_URL;
   delete env.COCELL_TOKEN;
   delete env.COCELL_DEVICE_TOKENS;
   delete env.COCELL_DEVICE_TOKENS_FILE;

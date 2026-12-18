@@ -23,10 +23,11 @@ mkdirSync(bin, { recursive: true });
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const release = mkdtempSync(join(root, 'cli-'));
 cpSync('dist', join(release, 'dist'), { recursive: true });
-cpSync('node_modules/ws', join(release, 'node_modules', 'ws'), {
-  recursive: true,
-  dereference: true,
-});
+for (const name of ['ws', 'postgres'])
+  cpSync('node_modules/' + name, join(release, 'node_modules', name), {
+    recursive: true,
+    dereference: true,
+  });
 const native = 'node_modules/node-pty';
 const binaries = existsSync(join(native, 'build/Release/pty.node'))
   ? 'build/Release'

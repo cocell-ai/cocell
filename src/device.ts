@@ -137,7 +137,7 @@ Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=1
 UMask=0077
-UnsetEnvironment=COCELL_TOKEN COCELL_DEVICE_TOKENS COCELL_DEVICE_TOKEN COCELL_URL COCELL_CLIENT_CERT COCELL_CLIENT_KEY
+UnsetEnvironment=COCELL_DATABASE_URL COCELL_WEB_TOKEN COCELL_TOKEN COCELL_DEVICE_TOKENS COCELL_DEVICE_TOKEN COCELL_URL COCELL_CLIENT_CERT COCELL_CLIENT_KEY
 
 [Install]
 WantedBy=default.target
@@ -186,11 +186,15 @@ export function device(args: string[]) {
       env.COCELL_CLIENT_KEY)
   )
     throw new Error('Supply a device token when overriding saved connection settings');
-  const token = supplied ?? saved?.token;
-  const device = values.device ?? saved?.device ?? 'local';
+  const client = !saved && !values.server && !env.COCELL_URL ? clientSettings() : undefined;
+  const token = supplied ?? saved?.token ?? client?.COCELL_DEVICE_TOKEN;
+  const device =
+    values.device ??
+    saved?.device ??
+    (supplied === undefined ? client?.COCELL_DEVICE_ID : undefined) ??
+    'local';
   if (!validName(device) || !validToken(token))
     throw new Error('Expected a device name and token. Use connect --device NAME --token -');
-  const client = !saved && !values.server && !env.COCELL_URL ? clientSettings() : undefined;
   const url =
     values.server ?? env.COCELL_URL ?? saved?.url ?? client?.COCELL_URL ?? 'ws://127.0.0.1:7310';
   if (

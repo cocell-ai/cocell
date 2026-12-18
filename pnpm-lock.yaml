@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      postgres:
+        specifier: ^3.4.11
+        version: 3.4.11
       ws:
         specifier: ^8.23.2
         version: 8.23.2
@@ -39,6 +42,10 @@ packages:
 
   node-pty@1.1.0:
     resolution: {integrity: sha512-20JqtutY6JPXTUnL0ij1uad7Qe1baT46lyolh2sSENDd4sTzKZ4nmAFkeAARDKwmlLjPx6XKRlwRUxwjOy+lUg==}
+
+  postgres@3.4.11:
+    resolution: {integrity: sha512-Nq+91BoO4YpEuINyPO+Vq61gyZSqLnhYxxlmTM4yFnJNljC8awbwLlIfUyWlLFLb05Vkx3pPfv6FSvCu/CA2CA==}
+    engines: {node: '>=12'}
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -77,6 +84,8 @@ snapshots:
     dependencies:
       node-addon-api: 7.1.1
     optional: true
+
+  postgres@3.4.11: {}
 
   typescript@5.9.3: {}
 

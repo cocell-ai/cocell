@@ -50,7 +50,7 @@ function save(file: string, value: unknown) {
   }
 }
 
-export function lifecycle(device: string, base: Driver, dir: string): Driver {
+export function lifecycle(device: string, base: Driver, dir: string, fixed?: string): Driver {
   if (!isAbsolute(dir))
     throw Error('COCELL_PROJECT_DIR must be absolute and private to this device');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -75,6 +75,7 @@ export function lifecycle(device: string, base: Driver, dir: string): Driver {
   for (const p of state.projects as ProjectState[]) {
     if (!validName(p.name) || records.has(p.name) || (p.managed && p.cwd !== join(data, p.name)))
       throw Error('Invalid project manifest');
+    if (p.name === fixed) throw Error('Fixed project conflicts with lifecycle storage');
     if (p.job) p.failed = true; // Do not repeat an interrupted destructive operation.
     records.set(p.name, p);
   }
@@ -197,6 +198,7 @@ export function lifecycle(device: string, base: Driver, dir: string): Driver {
     if (
       !validName(name) ||
       name === control ||
+      name === fixed ||
       running ||
       !['complete', 'create', 'archive', 'restore'].includes(action)
     )
@@ -212,7 +214,8 @@ export function lifecycle(device: string, base: Driver, dir: string): Driver {
         !/^[a-z0-9](?:[a-z0-9-]{0,42}[a-z0-9])?$/.test(name)
       )
         throw busy();
-      if (template && !source) throw new DriverError('Unknown COCELL_PROJECT_TEMPLATE');
+      if (template && (!source || source.name === fixed))
+        throw new DriverError('Unknown COCELL_PROJECT_TEMPLATE');
       if (bindings && !revision) throw new DriverError('Set COCELL_PROJECT_REVISION for Cellbox');
       p = {
         name,
