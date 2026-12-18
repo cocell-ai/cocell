@@ -97,9 +97,12 @@ test(
       'sh=/bin/sh',
     );
     await eventually(async () => (await listed()) === 1);
-    assert.equal(await start(['list'], { COCELL_TOKEN: key }).done, 1);
+    const deviceEnv = { COCELL_TOKEN: undefined, COCELL_DEVICE_TOKEN: key };
+    assert.equal(await start(['list'], deviceEnv).done, 0);
     assert.equal(await connect(env.COCELL_TOKEN).done, 1);
-    await assert.rejects(run('exec', 'dev/app', '--', 'other'));
+    assert.equal(await start(['exec', 'dev/app', '--', 'pwd'], deviceEnv).done, 0);
+    assert.equal(await start(['exec', 'other/app', '--', 'pwd'], deviceEnv).done, 1);
+    await assert.rejects(run('exec', 'dev/app', '--', 'other'), { code: 127 });
     const pipe = start(['exec', 'dev/app', '--', 'cat']);
     const bytes = randomBytes(2 << 20),
       chunks = [];

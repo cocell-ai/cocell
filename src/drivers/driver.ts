@@ -34,7 +34,7 @@ export interface Driver {
 }
 
 export function commands(items: unknown) {
-  if (!Array.isArray(items) || !items.length) throw new Error('Expected commands');
+  if (!Array.isArray(items)) throw new Error('Expected commands');
   const paths = new Map<string, string>();
   for (const item of items) {
     if (

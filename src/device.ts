@@ -213,5 +213,6 @@ export function device(args: string[]) {
       cert: env.COCELL_CLIENT_CERT,
       key: env.COCELL_CLIENT_KEY,
     });
+  env.COCELL_DEVICE_TOKEN = token;
   runConnector(device, token, host(managedProjects()));
 }
