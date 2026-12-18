@@ -1,0 +1,6 @@
+interface:
+  display_name: "CoCell"
+  short_description: "显式调用以管理 CoCell 项目、跨项目执行命令和交接任务"
+  default_prompt: "用 $cocell 列出当前可见的项目和状态。"
+policy:
+  allow_implicit_invocation: false
