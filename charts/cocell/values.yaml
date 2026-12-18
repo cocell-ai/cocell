@@ -2,12 +2,15 @@
 image: ""
 server:
   enabled: true
+  # COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Apply sql/schema.sql before startup.
   secret: server
 connector:
   enabled: false
   # Shared Host runtime (co-cell-agents), pinned by digest.
   image: ""
   device: ""
+  # Stable Pod hostname for tools that bind credentials to the host.
+  hostname: ""
   # COCELL_DEVICE_TOKEN, CELLBOX_CLIENT_ID and model settings.
   secret: agent-connector
   serverUrl: ""

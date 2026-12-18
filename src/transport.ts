@@ -7,7 +7,7 @@ export const validName = (value: unknown): value is string =>
 export const validToken = (value: unknown): value is string =>
   typeof value === 'string' && /^[!-~]+$/.test(value);
 
-export function token(key: 'COCELL_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_TOKEN') {
+export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_WEB_TOKEN') {
   const value = process.env[key];
   if (!validToken(value))
     throw new Error('Set ' + key + ' to a nonempty ASCII token without spaces');
@@ -16,6 +16,9 @@ export function token(key: 'COCELL_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_TOKE
 
 export function connectionOptions(path: string) {
   const url = new URL(path, process.env.COCELL_URL ?? 'ws://127.0.0.1:7310');
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  if (url.protocol === 'http:') url.protocol = 'ws:';
+  if (url.username || url.password) throw new Error('Credentials in server URL are not allowed');
   if (
     url.protocol !== 'wss:' &&
     !(url.protocol === 'ws:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
@@ -31,7 +34,7 @@ export function connectionOptions(path: string) {
 export function dial(
   path: string,
   credential = token(
-    process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_TOKEN',
+    process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_WEB_TOKEN',
   ),
 ) {
   const { url, tls } = connectionOptions(path);

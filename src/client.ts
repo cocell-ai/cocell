@@ -3,10 +3,10 @@ import type { WebSocket } from 'ws';
 import { dial, validName, forward } from './transport.ts';
 
 // Select one complete credential set. Never mix saved credentials with a URL override.
-function loadClientConfig() {
+export function loadClientConfig() {
   const keys = [
     'COCELL_URL',
-    'COCELL_TOKEN',
+    'COCELL_WEB_TOKEN',
     'COCELL_DEVICE_TOKEN',
     'COCELL_CLIENT_CERT',
     'COCELL_CLIENT_KEY',
@@ -33,16 +33,6 @@ function firstMessage(socket: WebSocket): Promise<string> {
   });
 }
 
-export async function list() {
-  loadClientConfig();
-  const socket = dial('/list');
-  try {
-    console.log(await firstMessage(socket));
-  } finally {
-    socket.close();
-  }
-}
-
 export async function exec(target: string, command: string, args: string[], tty = false) {
   if (tty && (!process.stdin.isTTY || !process.stdout.isTTY))
     throw new Error('-it requires a terminal for both stdin and stdout');
@@ -50,7 +40,7 @@ export async function exec(target: string, command: string, args: string[], tty 
   if (parts.length !== 2 || !parts.every(validName) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
   loadClientConfig();
-  const socket = dial('/open/' + target + '/' + command);
+  const socket = dial('/v1/exec/' + target + '/' + command);
   const wasRaw = process.stdin.isRaw;
   const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
   function resize() {

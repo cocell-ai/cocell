@@ -143,7 +143,24 @@ export function connect(file: string, mode = 'host') {
 
 export function runConnector(device: string, credential: string, driver: Driver, interval = 1000) {
   const dir = process.env.COCELL_PROJECT_DIR;
-  if (dir) driver = lifecycle(device, driver, dir);
+  // Optional operator-supplied Host registration, independent of project templates.
+  const spec = process.env.COCELL_FIXED_PROJECT;
+  const project = spec ? hostProjects([JSON.parse(spec)])[0] : undefined;
+  if (project) {
+    const base = driver;
+    let conflict = false;
+    driver = {
+      ...base,
+      async list() {
+        const items = await base.list();
+        const duplicate = items.some((p) => p.name === project.name || p.cwd === project.cwd);
+        if (duplicate && !conflict) console.error('Fixed project skipped: registration conflict');
+        conflict = duplicate;
+        return duplicate ? items : [...items, project];
+      },
+    };
+  }
+  if (dir) driver = lifecycle(device, driver, dir, project?.name);
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
@@ -172,11 +189,11 @@ export function runConnector(device: string, credential: string, driver: Driver,
         last = registration;
       } catch (error) {
         if (connection.readyState !== WebSocket.OPEN) return;
-        if (last !== '[]')
-          console.error(error instanceof DriverError ? error.message : 'Project discovery failed');
+        console.error(error instanceof DriverError ? error.message : 'Project discovery failed');
+        // A failed scan is not an authoritative empty project snapshot.
         projects.clear();
-        if (last !== '[]') connection.send('[]');
-        last = '[]';
+        connection.close(1011, 'Project discovery failed');
+        return;
       }
       refresh = setTimeout(publish, interval);
     }

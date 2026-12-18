@@ -1,20 +1,43 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 
-const clientHelp = `list/exec  Use COCELL_DEVICE_TOKEN for one device or COCELL_TOKEN for operator access.
+const clientHelp = `Use COCELL_DEVICE_TOKEN for one device or COCELL_WEB_TOKEN for global administration.
 The device token takes precedence and allows running programs as the Connector user.
-With no client variables set, list and exec read ~/.config/cocell/client.env
+With no client variables set, clients read ~/.config/cocell/client.env
 (or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and one token
 there, plus both TLS file paths if required. Any client variable disables this file.
 Set COCELL_URL for a remote server (wss://).
 For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.`;
 const help = new Map([
   [
+    'login',
+    `cocell login --server URL [--token -]
+
+Enter a Web or Device token via hidden prompt or stdin. Replaces client.env after verification.
+Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY when mutual TLS is required.`,
+  ],
+  [
+    'whoami',
+    `cocell whoami
+
+${clientHelp}`,
+  ],
+  [
+    'device',
+    `cocell device list
+cocell device create NAME [--role normal|admin] [--out NEW_FILE]
+cocell device update NAME --role normal|admin
+cocell device rotate NAME [--out NEW_FILE]
+cocell device revoke NAME
+
+Admin only for changes. Create and rotate return a token once. Use --out for a private file.
+Rotation reactivates a revoked device. ${clientHelp}`,
+  ],
+  [
     'serve',
     `cocell serve
 
-serve    Set COCELL_TOKEN and either COCELL_DEVICE_TOKENS (JSON) or COCELL_DEVICE_TOKENS_FILE
-         (private JSON file, reloaded every second). Map each device name to a distinct token.
+Set COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Initialize PostgreSQL with sql/schema.sql.
 Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   ],
   [
@@ -23,7 +46,7 @@ Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
 cocell connect [--driver host|cellbox] CONFIG.json
 
 connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
-The default device is local. Use the exact device name configured by the server.
+After device login, connect uses the saved ID and token by default. Otherwise the default ID is local.
 With no URL override, use the address and TLS paths from client.env when available.
 --background saves private device settings and enables the Linux systemd user service.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
@@ -42,8 +65,9 @@ Relative directories resolve from the Connector's working directory.`,
     'project',
     `cocell project add DIR [--name NAME] [--command NAME=/absolute/path ...]
 cocell project remove NAME
-cocell project create|complete|archive|restore DEVICE/NAME
+cocell project create|inspect|complete|archive|restore DEVICE/NAME
 
+Normal devices manage their own projects. Admin devices and Web credentials can manage all.
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
 COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
 Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
@@ -57,9 +81,9 @@ Removing a registration leaves files intact.`,
   ],
   [
     'list',
-    `cocell list
+    `cocell list [--all]
 
-Print online projects as a JSON array of {device, project, cwd, commands}.
+Print online projects as JSON. --all includes offline snapshots.
 ${clientHelp}`,
   ],
   [
@@ -87,14 +111,12 @@ async function main() {
   if (args.length === 1 && args[0] === '--help' && help.has(command))
     return console.log(help.get(command));
   if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
-  if (command === 'project' && ['create', 'complete', 'archive', 'restore'].includes(args[0])) {
-    const parts = args[1]?.split('/');
-    if (args.length !== 2 || parts?.length !== 2) throw new Error(help.get('project'));
-    return (await import('./client.ts')).exec(parts[0] + '/cocell-projects', 'project', [
-      args[0],
-      parts[1],
-    ]);
-  }
+  if (
+    ['device', 'login', 'whoami', 'list'].includes(command) ||
+    (command === 'project' &&
+      ['create', 'complete', 'archive', 'restore', 'inspect'].includes(args[0]))
+  )
+    return (await import('./manage-cli.ts')).manage(command, args);
   if (command === 'project' && args[0] === 'register') args[0] = 'add';
   if (command === 'project') return (await import('./device.ts')).project(args);
   if (
@@ -106,7 +128,6 @@ async function main() {
     return (await import('./connector.ts')).connect(args[0]);
   if (command === 'connect' && args.length === 3 && args[0] === '--driver')
     return (await import('./connector.ts')).connect(args[2], args[1]);
-  if (command === 'list' && !args.length) return (await import('./client.ts')).list();
   if (command === 'exec') {
     const tty = args[0] === '-it';
     if (tty) args.shift();

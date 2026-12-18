@@ -4,7 +4,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { listen } from '../dist/server.js';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { spawn as pty } from 'node-pty';
 
 const cli = resolve('dist/cli.js');
-const admin = resolve('scripts/device-tokens.mjs');
+
 const exec = promisify(execFile);
 async function eventually(check) {
   const until = Date.now() + 6000;
@@ -23,21 +23,54 @@ async function eventually(check) {
 }
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cocell-'));
-  const portProbe = createServer().listen(0, '127.0.0.1');
-  await once(portProbe, 'listening');
-  const port = String(portProbe.address().port);
-  await new Promise((r) => portProbe.close(r));
+  // Exercise the real HTTP, WebSocket and CLI paths without writing to a shared database.
+  const devices = new Map();
+  const snapshots = new Map();
+  const store = {
+    async authenticate(hash) {
+      for (const [id, d] of devices) if (d.hash === hash) return { id, role: d.role };
+    },
+    async devices(scope) {
+      return [...devices.values()]
+        .filter((d) => !scope || d.id === scope)
+        .map(({ id, role }) => ({ id, role }));
+    },
+    async change(id, change) {
+      const previous = devices.get(id);
+      if ((change.action === 'create') === !!previous) return;
+      const role = change.role ?? previous.role;
+      const hash = change.action === 'revoke' ? null : (change.hash ?? previous.hash);
+      devices.set(id, { id, role, hash });
+      return { id, role };
+    },
+    async projects(scope) {
+      return [...snapshots].flatMap(([device, projects]) =>
+        scope && device !== scope
+          ? []
+          : [...projects].map(([project, details]) => ({ device, project, details })),
+      );
+    },
+    async publish(id, projects) {
+      snapshots.set(id, projects);
+    },
+    async seen() {},
+    async close() {},
+  };
+  const web = randomBytes(32).toString('hex');
+  const server = listen(store, web, 0);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const port = String(server.address().port);
   const env = {
     HOME: dir,
     PATH: process.env.PATH,
     COCELL_PORT: port,
     COCELL_URL: 'ws://127.0.0.1:' + port,
-    COCELL_TOKEN: randomBytes(32).toString('hex'),
+    COCELL_WEB_TOKEN: web,
   };
   const opts = { cwd: dir, env, timeout: 8000 };
-  const tokens = join(dir, 'tokens.json');
-  const manage = (...args) => exec(process.execPath, [admin, '--file', tokens, ...args], opts);
   const run = (...args) => exec(process.execPath, [cli, ...args], opts);
+  const manage = (...args) => run('device', ...args);
   const children = new Set();
   function start(args, overrides = {}) {
     const p = spawn(process.execPath, [cli, ...args], { cwd: dir, env: { ...env, ...overrides } });
@@ -59,8 +92,7 @@ async function fixture(t) {
     assert.equal(statSync(out).mode & 0o777, 0o600);
     return readFileSync(out, 'utf8').trim();
   }
-  const key = await issue('issue');
-  const server = start(['serve'], { COCELL_DEVICE_TOKENS_FILE: tokens });
+  const key = await issue('create');
   const listed = async () => JSON.parse((await run('list')).stdout).length;
   await eventually(async () => {
     try {
@@ -97,9 +129,19 @@ test(
       'sh=/bin/sh',
     );
     await eventually(async () => (await listed()) === 1);
-    const deviceEnv = { COCELL_TOKEN: undefined, COCELL_DEVICE_TOKEN: key };
+    const deviceEnv = { COCELL_WEB_TOKEN: undefined, COCELL_DEVICE_TOKEN: key };
     assert.equal(await start(['list'], deviceEnv).done, 0);
-    assert.equal(await connect(env.COCELL_TOKEN).done, 1);
+    assert.equal(await start(['device', 'create', 'peer'], deviceEnv).done, 1);
+    await manage('update', 'dev', '--role', 'admin');
+    await eventually(async () => (await listed()) === 1);
+    assert.equal(
+      await start(['device', 'create', 'peer', '--out', join(dir, 'peer')], deviceEnv).done,
+      0,
+    );
+    await manage('update', 'dev', '--role', 'normal');
+    await eventually(async () => (await listed()) === 1);
+    assert.equal(await start(['device', 'rotate', 'peer'], deviceEnv).done, 1);
+    assert.equal(await connect(env.COCELL_WEB_TOKEN).done, 1);
     assert.equal(await start(['exec', 'dev/app', '--', 'pwd'], deviceEnv).done, 0);
     assert.equal(await start(['exec', 'other/app', '--', 'pwd'], deviceEnv).done, 1);
     await assert.rejects(run('exec', 'dev/app', '--', 'other'), { code: 127 });
@@ -138,7 +180,7 @@ test(
       'sh=/bin/sh',
     );
     await eventually(async () => (await listed()) === 1);
-    await assert.rejects(manage('issue', 'dev', '--out', join(dir, 'duplicate')));
+    await assert.rejects(manage('create', 'dev', '--out', join(dir, 'duplicate')));
     const active = start(['exec', 'dev/app', '--', 'sh', '-c', 'echo $$; exec /bin/sleep 30']);
     const [pid] = await once(active.stdout, 'data');
     const next = await issue('rotate');
@@ -160,7 +202,8 @@ test(
     await manage('revoke', 'dev');
     await eventually(async () => (await listed()) === 0);
     assert.equal(await updated.done, 1);
-    assert.equal((await manage('list')).stdout, '');
+    assert.equal(JSON.parse((await run('list', '--all')).stdout)[0].online, false);
+    assert.equal(await start(['whoami'], { COCELL_DEVICE_TOKEN: next }).done, 1);
   },
 );
 
