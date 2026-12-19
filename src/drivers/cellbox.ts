@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import type { ProjectState, ProjectStorageFactory } from '../projects.ts';
 import { validName } from '../transport.ts';
+import { DriverError, type Driver, type Project } from './driver.ts';
+import { host } from './host.ts';
 
 type Volume = { volumeId: string; mountPath: string; backupId?: string };
-export type BoxPlan = {
+type BoxPlan = {
   box: string;
   clientId: string;
   revisionId: string;
@@ -11,6 +16,7 @@ export type BoxPlan = {
   ownerKey: string;
   volumes: Volume[];
 };
+type CellboxProject = ProjectState & { box?: BoxPlan; candidate?: BoxPlan };
 type Operation = { id: string; status: string; result?: { backupId?: string } };
 type Box = Omit<BoxPlan, 'volumes'> & {
   id: string;
@@ -22,11 +28,85 @@ type Box = Omit<BoxPlan, 'volumes'> & {
 const id = () => 'cc-' + randomUUID();
 const home = '/home/agent';
 
+export function cellbox(
+  device: string,
+  file: string,
+  load: () => Project[],
+): Driver & { projectStorage?: ProjectStorageFactory } {
+  if (!process.env.CELLBOX_CLIENT_ID || !process.env.CELLBOX_API_URL)
+    throw Error('Cellbox requires CELLBOX_CLIENT_ID and CELLBOX_API_URL');
+  const dir = process.env.COCELL_PROJECT_DIR;
+  const revision = process.env.COCELL_PROJECT_REVISION;
+  if (Boolean(dir) !== Boolean(revision))
+    throw Error('Set COCELL_PROJECT_DIR and COCELL_PROJECT_REVISION together for managed Cellbox projects');
+  const bindings = resolve(process.env.CELLBOX_PROJECTS_FILE ?? file);
+  process.env.CELLBOX_PROJECTS_FILE = bindings;
+
+  // The connector starts local processes even when their project has a Box binding.
+  const processDriver = host(load);
+  return revision
+    ? { ...processDriver, projectStorage: projectStorage(device, bindings, revision) }
+    : processDriver;
+}
+
+function projectStorage(device: string, bindings: string, revision: string): ProjectStorageFactory {
+  return (root, save) => {
+    const file = join(root, 'bindings.json');
+    process.env.CELLBOX_PROJECTS_FILE = file;
+    let published = '';
+    return {
+      async create(p: CellboxProject, persist) {
+        const plan = await boxPlan(revision);
+        p.box = plan;
+        persist();
+        await provision(plan);
+      },
+      async prepareArchive(p: CellboxProject) {
+        const plan = p.box;
+        if (!plan) return;
+        const generation = await backupBox(plan);
+        return () => releaseBox(plan, generation);
+      },
+      async prepareRestore(p: CellboxProject, persist) {
+        if (!p.box) return;
+        const candidate = await boxPlan(p.box.revisionId, p.box);
+        p.candidate = candidate;
+        persist();
+        await provision(candidate, p.box);
+      },
+      finishRestore(p: CellboxProject) {
+        if (p.candidate) p.box = p.candidate;
+        delete p.candidate;
+      },
+      sandbox(p: CellboxProject) {
+        if (p.box && !p.archived && !p.job)
+          return { box: p.box.box, volumeId: p.box.volumes[1].volumeId, remote: true };
+      },
+      publish(items) {
+        const config = JSON.parse(readFileSync(bindings, 'utf8'));
+        if (config.device !== undefined && config.device !== device)
+          throw new DriverError('Project busy or unavailable');
+        const projects = [
+          ...config.projects,
+          ...items.flatMap(({ name, cwd, lifecycle }) =>
+            lifecycle?.sandbox ? [{ name, cwd, sandbox: lifecycle.sandbox }] : [],
+          ),
+        ];
+        const text = JSON.stringify(projects);
+        if (published !== text) {
+          save(file, { device, projects });
+          published = text;
+        }
+      },
+    };
+  };
+}
+
 function ensure(ok: unknown): asserts ok {
   if (!ok) throw Error('Cellbox identity or backup check failed');
 }
 
-export async function boxPlan(revisionId: string, source?: BoxPlan): Promise<BoxPlan> {
+async function boxPlan(revisionId: string, source?: BoxPlan): Promise<BoxPlan> {
   const clientId = process.env.CELLBOX_CLIENT_ID;
   ensure(clientId && validName(revisionId) && (!source || source.clientId === clientId));
   const revision = await get<{ id: string; status: string; profileId: string }>(
@@ -128,7 +208,7 @@ async function checkBox(p: BoxPlan) {
   return b;
 }
 
-export async function provision(p: BoxPlan, source?: BoxPlan) {
+async function provision(p: BoxPlan, source?: BoxPlan) {
   for (const v of p.volumes) {
     const old = source?.volumes.find((m) => m.mountPath === v.mountPath);
     if (source) {
@@ -153,7 +233,7 @@ export async function provision(p: BoxPlan, source?: BoxPlan) {
   ensure((await checkBox(p)).phase === 'running');
 }
 
-export async function backupBox(p: BoxPlan) {
+async function backupBox(p: BoxPlan) {
   ensure((await get<{ enabled: boolean }>(p.clientId, 'backup-policy')).enabled);
   let b = await checkBox(p);
   if (b.phase === 'running') {
@@ -192,7 +272,7 @@ export async function backupBox(p: BoxPlan) {
   return b.generation;
 }
 
-export async function releaseBox(p: BoxPlan, generation: number) {
+async function releaseBox(p: BoxPlan, generation: number) {
   const b = await checkBox(p);
   ensure(
     b.phase === 'suspended' && b.generation === generation && p.volumes.every((v) => v.backupId),

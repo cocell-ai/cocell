@@ -60,7 +60,7 @@ spec:
           workingDir: /
           command: ["/sbin/tini", "-g", "--", "/usr/local/bin/cellbox-tools", "run-agent"]
           {{- end }}
-          args: ["connect", "/config/config.json"]
+          args: ["connect", "--driver", "cellbox", "/config/config.json"]
           env:
             - {name: CELLBOX_PROJECTS_FILE, value: /config/config.json}
             - name: CELLBOX_API_URL

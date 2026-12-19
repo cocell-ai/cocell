@@ -1,4 +1,4 @@
-import { lifecycle } from './projects.ts';
+import { lifecycle, type ProjectStorageFactory } from './projects.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
@@ -98,20 +98,8 @@ async function launch(
   if (socket.readyState === WebSocket.OPEN) socket.send(String(code));
 }
 
-export function connect(file: string, mode = 'host') {
+export async function connect(file: string, mode = 'host') {
   if (!['host', 'cellbox'].includes(mode)) throw new Error('Expected host or cellbox driver');
-  if (mode === 'cellbox') {
-    if (
-      !process.env.COCELL_PROJECT_DIR ||
-      !process.env.COCELL_PROJECT_REVISION ||
-      !process.env.CELLBOX_CLIENT_ID ||
-      !process.env.CELLBOX_API_URL
-    )
-      throw new Error(
-        'Cellbox requires COCELL_PROJECT_DIR, COCELL_PROJECT_REVISION, CELLBOX_CLIENT_ID and CELLBOX_API_URL',
-      );
-    process.env.CELLBOX_PROJECTS_FILE ??= file;
-  }
   const credential = token('COCELL_DEVICE_TOKEN');
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
@@ -129,19 +117,25 @@ export function connect(file: string, mode = 'host') {
   const device = config.device;
   const initial = hostProjects(config.projects);
   const reload = typeof file === 'string' && statSync(file).isFile();
-  return runConnector(
-    device,
-    credential,
-    host(() => {
-      if (!reload) return initial;
-      const next = readConfig();
-      if (next.device !== device) throw new Error('Restart to change device name');
-      return hostProjects(next.projects);
-    }),
-  );
+  const load = () => {
+    if (!reload) return initial;
+    const next = readConfig();
+    if (next.device !== device) throw new Error('Restart to change device name');
+    return hostProjects(next.projects);
+  };
+  if (mode === 'cellbox') {
+    const { cellbox } = await import('./drivers/cellbox.ts');
+    return runConnector(device, credential, cellbox(device, file, load));
+  }
+  return runConnector(device, credential, host(load));
 }
 
-export function runConnector(device: string, credential: string, driver: Driver, interval = 1000) {
+export function runConnector(
+  device: string,
+  credential: string,
+  driver: Driver & { projectStorage?: ProjectStorageFactory },
+  interval = 1000,
+) {
   const dir = process.env.COCELL_PROJECT_DIR;
   // Optional operator-supplied Host registration, independent of project templates.
   const spec = process.env.COCELL_FIXED_PROJECT;
@@ -160,7 +154,7 @@ export function runConnector(device: string, credential: string, driver: Driver,
       },
     };
   }
-  if (dir) driver = lifecycle(device, driver, dir, project?.name);
+  if (dir) driver = lifecycle(device, driver, dir, project?.name, driver.projectStorage);
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
