@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer, type ServerResponse } from 'node:http';
 import { database, type Identity, type Store } from './store.ts';
-import { authorization, management, Problem, reply, scope } from './management.ts';
-import { token, validName } from './transport.ts';
+import { authorization, management, Problem, reply, scope, type ProjectFile } from './management.ts';
+import type { Project as DriverProject } from './drivers/driver.ts';
+import { fileReader, token, validName } from './transport.ts';
 
 interface Project {
   cwd: string;
   commands: string[];
   internal?: boolean;
+  lifecycle?: DriverProject['lifecycle'];
+  capabilities?: { files: true };
 }
 
 interface Device {
@@ -51,6 +54,7 @@ function parseProjects(raw: string) {
       cwd: item.cwd,
       commands: item.commands,
       internal: item.internal === true || undefined,
+      ...(item.capabilities?.files === true && { capabilities: { files: true } }),
       ...(l && {
         lifecycle: {
           status: l.status,
@@ -65,6 +69,37 @@ function parseProjects(raw: string) {
 }
 
 type Pending = { device: Device; attach(socket: WebSocket): void };
+type FileRead = {
+  device: Device;
+  actor: string | null;
+  project: string;
+  cwd: string;
+  reader: string;
+  cancel(error: Problem): void;
+};
+
+function availableReader(name: string, project: Project) {
+  const status = project.lifecycle?.status;
+  if (
+    !project.internal &&
+    project.capabilities?.files &&
+    (!status || status === 'active' || status === 'completed')
+  )
+    return fileReader(name, project.commands);
+}
+
+function downloadHeaders(res: ServerResponse, path: string) {
+  const name = encodeURIComponent(path.split('/').at(-1)!).replace(/[!'()*]/g, (character) =>
+    '%' + character.charCodeAt(0).toString(16).toUpperCase(),
+  );
+  res.writeHead(200, {
+    'content-type': 'application/octet-stream',
+    'content-disposition': "attachment; filename*=UTF-8''" + name,
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+}
+
 export async function serve() {
   const web = token('COCELL_WEB_TOKEN');
   if (web.length < 16) throw Error('COCELL_WEB_TOKEN must be at least 16 characters');
@@ -85,6 +120,7 @@ export function listen(store: Store, web: string, port: number) {
   const devices = new Map<string, Device>();
   const registering = new Set<string>();
   const waiting = new Map<string, Pending>();
+  const fileReads = new Set<FileRead>();
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
   const identities = new WeakMap<WebSocket, Identity>();
   const connectors = new WeakSet<WebSocket>();
@@ -109,6 +145,9 @@ export function listen(store: Store, web: string, port: number) {
           try {
             const row = await store.change(id, change);
             if (row && change.action !== 'create') {
+              for (const read of fileReads) {
+                if (read.actor === id) read.cancel(new Problem(403, 'Device credentials changed'));
+              }
               for (const socket of server.clients) {
                 if (identities.get(socket)?.id !== id) continue;
                 if (change.action === 'update' && connectors.has(socket)) continue;
@@ -125,10 +164,16 @@ export function listen(store: Store, web: string, port: number) {
           guard(version);
           return lifecycle(id, name, action, response);
         },
+        file(id, name, file, response) {
+          guard(version);
+          return projectFile(id, name, file, response, actor);
+        },
       });
-      reply(res, 200, result);
+      if (!res.writableEnded && !res.destroyed) reply(res, 200, result);
     } catch (error) {
-      if (error instanceof Problem) reply(res, error.status, { error: error.message });
+      if (res.destroyed) return;
+      if (res.headersSent) res.destroy();
+      else if (error instanceof Problem) reply(res, error.status, { error: error.message });
       else reply(res, 503, { error: 'Management service unavailable' });
     }
   });
@@ -164,6 +209,109 @@ export function listen(store: Store, web: string, port: number) {
       clearTimeout(timer);
     }
   });
+
+  function projectFile(
+    id: string,
+    name: string,
+    file: ProjectFile,
+    res: ServerResponse,
+    actor: Identity,
+  ) {
+    const device = devices.get(id);
+    if (!device) throw new Problem(409, 'Device offline');
+    const project = device.projects.get(name);
+    if (!project || project.internal) throw new Problem(404, 'Unknown project');
+    const reader = availableReader(name, project);
+    if (!reader) throw new Problem(409, 'Project file access unavailable');
+    if (reader === 'cocell-admin-read' && actor.role !== 'admin')
+      throw new Problem(403, 'Admin required');
+    if (res.destroyed) return Promise.resolve();
+
+    return new Promise<void>((resolve, reject) => {
+      const ticket = randomUUID();
+      const read = { device, actor: actor.id, project: name, cwd: project.cwd, reader, cancel: finish };
+      const timer = setTimeout(() => finish(new Problem(504, 'File read timed out')), 20000);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let stderr = 0;
+      let channel: WebSocket | undefined;
+      function disconnected() {
+        finish(new Problem(502, 'File connection closed'));
+      }
+      function resume() {
+        channel?.resume();
+      }
+      function finish(error?: Problem) {
+        if (!fileReads.delete(read)) return;
+        clearTimeout(timer);
+        waiting.delete(ticket);
+        res.off('close', disconnected).off('drain', resume);
+        channel?.off('close', disconnected).terminate();
+        if (error) reject(error);
+        else resolve();
+      }
+      fileReads.add(read);
+      res.once('close', disconnected);
+      waiting.set(ticket, {
+        device,
+        attach(socket) {
+          channel = socket;
+          socket.once('close', disconnected);
+          socket.on('message', (raw, binary) => {
+            if (!fileReads.has(read)) return;
+            if (binary) {
+              const data = raw as Buffer;
+              if (data[0] === 2) {
+                if ((stderr += data.length - 1) > (64 << 10))
+                  finish(new Problem(502, 'Invalid file response'));
+                return;
+              }
+              if (data[0] !== 1) return finish(new Problem(502, 'Invalid file response'));
+              const bytes = data.subarray(1);
+              if (!bytes.length) return;
+              if ((size += bytes.length) > (12 << 20))
+                return finish(new Problem(413, 'File or directory exceeds limit'));
+              if (!file.download) chunks.push(bytes);
+              else {
+                if (!res.headersSent) downloadHeaders(res, file.path);
+                if (!res.write(bytes) && !socket.isPaused) {
+                  socket.pause();
+                  res.once('drain', resume);
+                }
+              }
+              return;
+            }
+            const code = raw.toString();
+            if (code === '3') return finish(new Problem(404, 'File unavailable'));
+            if (code === '4') return finish(new Problem(413, 'File or directory exceeds limit'));
+            if (code !== '0') return finish(new Problem(502, 'File read failed'));
+            if (file.download) {
+              if (!res.headersSent) downloadHeaders(res, file.path);
+              res.end();
+            } else {
+              let entries;
+              try {
+                entries = JSON.parse(Buffer.concat(chunks, size).toString());
+              } catch {
+                return finish(new Problem(502, 'Invalid directory response'));
+              }
+              if (!Array.isArray(entries)) return finish(new Problem(502, 'Invalid directory response'));
+              reply(res, 200, entries);
+            }
+            finish();
+          });
+          socket.send(JSON.stringify([file.download ? 'read' : 'list', file.path || '.']));
+          socket.send('eof');
+        },
+      });
+      device.socket.send(
+        JSON.stringify({ ticket, project: name, name: reader, file: true, cwd: project.cwd }),
+        (error) => {
+          if (error) disconnected();
+        },
+      );
+    });
+  }
 
   // Reuse the Connector's internal lifecycle command, keeping filesystem work off the server.
   function lifecycle(id: string, name: string, action: string, res: ServerResponse) {
@@ -267,6 +415,9 @@ export function listen(store: Store, web: string, port: number) {
           registering.delete(id);
           if (devices.get(id) === active) devices.delete(id);
           for (const client of active.clients) client.terminate();
+          for (const read of fileReads) {
+            if (read.device === active) read.cancel(new Problem(502, 'File connection closed'));
+          }
         }
       });
       let publishing = Promise.resolve();
@@ -286,6 +437,16 @@ export function listen(store: Store, web: string, port: number) {
             if (socket.readyState !== WebSocket.OPEN) return;
             active!.projects = projects;
             devices.set(id, active!);
+            for (const read of fileReads) {
+              if (read.device !== active) continue;
+              const project = projects.get(read.project);
+              if (
+                !project ||
+                project.cwd !== read.cwd ||
+                availableReader(read.project, project) !== read.reader
+              )
+                read.cancel(new Problem(409, 'Project file access unavailable'));
+            }
             clearTimeout(timer);
             socket.resume();
           })

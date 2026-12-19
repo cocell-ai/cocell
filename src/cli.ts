@@ -71,7 +71,7 @@ Normal devices manage their own projects. Admin devices and Web credentials can 
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
 COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
 Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
-Set COCELL_PROJECT_REVISION for new Cellbox projects. Otherwise create Host directories.
+Use --driver cellbox and set COCELL_PROJECT_REVISION for managed Cellbox projects.
 Completion archives idle projects after 24 hours. Archive runs early after completion.
 Only created projects release storage. Restore reactivates an archived or completed project.
 

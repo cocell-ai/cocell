@@ -1,8 +1,8 @@
-import { lifecycle } from './projects.ts';
+import { lifecycle, type ProjectStorageFactory } from './projects.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
-import { dial, token, validName } from './transport.ts';
+import { dial, fileReader, token, validName } from './transport.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 
@@ -98,20 +98,8 @@ async function launch(
   if (socket.readyState === WebSocket.OPEN) socket.send(String(code));
 }
 
-export function connect(file: string, mode = 'host') {
+export async function connect(file: string, mode = 'host') {
   if (!['host', 'cellbox'].includes(mode)) throw new Error('Expected host or cellbox driver');
-  if (mode === 'cellbox') {
-    if (
-      !process.env.COCELL_PROJECT_DIR ||
-      !process.env.COCELL_PROJECT_REVISION ||
-      !process.env.CELLBOX_CLIENT_ID ||
-      !process.env.CELLBOX_API_URL
-    )
-      throw new Error(
-        'Cellbox requires COCELL_PROJECT_DIR, COCELL_PROJECT_REVISION, CELLBOX_CLIENT_ID and CELLBOX_API_URL',
-      );
-    process.env.CELLBOX_PROJECTS_FILE ??= file;
-  }
   const credential = token('COCELL_DEVICE_TOKEN');
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
@@ -129,24 +117,32 @@ export function connect(file: string, mode = 'host') {
   const device = config.device;
   const initial = hostProjects(config.projects);
   const reload = typeof file === 'string' && statSync(file).isFile();
-  return runConnector(
-    device,
-    credential,
-    host(() => {
-      if (!reload) return initial;
-      const next = readConfig();
-      if (next.device !== device) throw new Error('Restart to change device name');
-      return hostProjects(next.projects);
-    }),
-  );
+  const load = () => {
+    if (!reload) return initial;
+    const next = readConfig();
+    if (next.device !== device) throw new Error('Restart to change device name');
+    return hostProjects(next.projects);
+  };
+  if (mode === 'cellbox') {
+    const { cellbox } = await import('./drivers/cellbox.ts');
+    return runConnector(device, credential, cellbox(device, file, load));
+  }
+  return runConnector(device, credential, host(load));
 }
 
-export function runConnector(device: string, credential: string, driver: Driver, interval = 1000) {
+export function runConnector(
+  device: string,
+  credential: string,
+  driver: Driver & { projectStorage?: ProjectStorageFactory },
+  interval = 1000,
+) {
   const dir = process.env.COCELL_PROJECT_DIR;
+  const localFiles = driver.localFiles;
   // Optional operator-supplied Host registration, independent of project templates.
   const spec = process.env.COCELL_FIXED_PROJECT;
   const project = spec ? hostProjects([JSON.parse(spec)])[0] : undefined;
   if (project) {
+    project.localFiles = true;
     const base = driver;
     let conflict = false;
     driver = {
@@ -160,11 +156,15 @@ export function runConnector(device: string, credential: string, driver: Driver,
       },
     };
   }
-  if (dir) driver = lifecycle(device, driver, dir, project?.name);
+  if (dir) driver = lifecycle(device, driver, dir, project?.name, driver.projectStorage);
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
   let delay = 500;
+  function registeredReader(item: Project) {
+    if (!item.internal && (localFiles || item.localFiles))
+      return fileReader(item.name, [...item.commands.keys()]);
+  }
   function register() {
     const connection = dial('/register/' + device, credential);
     control = connection;
@@ -177,12 +177,13 @@ export function runConnector(device: string, credential: string, driver: Driver,
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
         const registration = JSON.stringify(
-          items.map(({ name, cwd, commands, lifecycle, internal }) => ({
-            name,
-            cwd,
-            commands: [...commands.keys()],
-            lifecycle,
-            internal,
+          items.map((item) => ({
+            name: item.name,
+            cwd: item.cwd,
+            commands: [...item.commands.keys()],
+            lifecycle: item.lifecycle,
+            internal: item.internal,
+            capabilities: registeredReader(item) ? { files: true } : undefined,
           })),
         );
         if (last !== registration) connection.send(registration);
@@ -227,6 +228,20 @@ export function runConnector(device: string, credential: string, driver: Driver,
       sessions.add(socket);
       socket.once('close', () => sessions.delete(socket));
       socket.once('message', (data) => {
+        if (request.file === true) {
+          const current = projects.get(request.project);
+          const status = current?.lifecycle?.status;
+          const reader = current && registeredReader(current);
+          if (
+            !current ||
+            current.cwd !== request.cwd ||
+            !reader ||
+            request.name !== reader ||
+            (status && status !== 'active' && status !== 'completed')
+          )
+            return socket.close(1008, 'Project unavailable');
+          return void launch(socket, driver, current, current.commands.get(reader)!, data.toString());
+        }
         if (!project || !command) return socket.close(1008, 'Project unavailable');
         void launch(socket, driver, project, command, data.toString());
       });

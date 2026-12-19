@@ -5,7 +5,6 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
   renameSync,
   writeFileSync,
@@ -16,10 +15,9 @@ import { validName } from './transport.ts';
 import { readPrivate } from './config.ts';
 import { DriverError, type Driver, type Project } from './drivers/driver.ts';
 import { identity, recover, release, snapshot, type Snapshot } from './drivers/archive.ts';
-import { backupBox, boxPlan, provision, releaseBox, type BoxPlan } from './drivers/cellbox.ts';
 
 type Job = 'create' | 'archive' | 'restore';
-type ProjectState = {
+export type ProjectState = {
   name: string;
   cwd: string;
   commands: [string, string][];
@@ -31,9 +29,18 @@ type ProjectState = {
   job?: Job;
   failed?: boolean;
   snapshot?: Snapshot;
-  box?: BoxPlan;
-  candidate?: BoxPlan;
 };
+
+interface ProjectStorage {
+  create(project: ProjectState, persist: () => void): Promise<void>;
+  prepareArchive(project: ProjectState): Promise<(() => Promise<void>) | undefined>;
+  prepareRestore(project: ProjectState, persist: () => void): Promise<void>;
+  finishRestore(project: ProjectState): void;
+  sandbox(project: ProjectState): NonNullable<Project['lifecycle']>['sandbox'];
+  publish(items: Project[]): void;
+}
+
+export type ProjectStorageFactory = (root: string, write: typeof save) => ProjectStorage;
 
 const control = 'cocell-projects';
 const day = 86400000;
@@ -50,7 +57,18 @@ function save(file: string, value: unknown) {
   }
 }
 
-export function lifecycle(device: string, base: Driver, dir: string, fixed?: string): Driver {
+// Preserve the original serialized format without interpreting another driver's plans.
+function hasDriverState(project: ProjectState) {
+  return ('box' in project && !!project.box) || ('candidate' in project && !!project.candidate);
+}
+
+export function lifecycle(
+  device: string,
+  base: Driver,
+  dir: string,
+  fixed?: string,
+  createStorage?: ProjectStorageFactory,
+): Driver {
   if (!isAbsolute(dir))
     throw Error('COCELL_PROJECT_DIR must be absolute and private to this device');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -76,35 +94,18 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
     if (!validName(p.name) || records.has(p.name) || (p.managed && p.cwd !== join(data, p.name)))
       throw Error('Invalid project manifest');
     if (p.name === fixed) throw Error('Fixed project conflicts with lifecycle storage');
+    if (!createStorage && hasDriverState(p))
+      throw Error('Lifecycle directory requires its original project driver');
     if (p.job) p.failed = true; // Do not repeat an interrupted destructive operation.
     records.set(p.name, p);
   }
+  const storage = createStorage?.(root, save);
   const persist = () => save(file, { device, archives, projects: [...records.values()] });
   const counts = new Map<string, number>();
   let running = false;
   let registered: Project[] = [];
   const current = (name: string) => registered.find((p) => p.name === name);
   const template = process.env.COCELL_PROJECT_TEMPLATE;
-  const revision = process.env.COCELL_PROJECT_REVISION;
-  const bindings = process.env.CELLBOX_PROJECTS_FILE;
-  if (bindings) process.env.CELLBOX_PROJECTS_FILE = join(root, 'bindings.json');
-  let published = '';
-  function publishBindings(items: Project[]) {
-    if (!bindings) return;
-    const config = JSON.parse(readFileSync(bindings, 'utf8'));
-    if (config.device !== undefined && config.device !== device) throw busy();
-    const projects = [
-      ...config.projects,
-      ...items
-        .filter((p) => p.lifecycle?.sandbox)
-        .map((p) => ({ name: p.name, cwd: p.cwd, sandbox: p.lifecycle!.sandbox })),
-    ];
-    const text = JSON.stringify(projects);
-    if (published !== text) {
-      save(join(root, 'bindings.json'), { device, projects });
-      published = text;
-    }
-  }
 
   function view(p: ProjectState): Project {
     const status = p.failed
@@ -116,15 +117,16 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
           : p.completedAt != null
             ? 'completed'
             : 'active';
-    const sandbox =
-      p.box && !p.archived && !p.job
-        ? { box: p.box.box, volumeId: p.box.volumes[1].volumeId, remote: true as const }
-        : undefined;
     return {
       name: p.name,
       cwd: p.cwd,
       commands: new Map(p.commands),
-      lifecycle: { status, completedAt: p.completedAt ?? null, managed: p.managed, sandbox },
+      lifecycle: {
+        status,
+        completedAt: p.completedAt ?? null,
+        managed: p.managed,
+        sandbox: storage?.sandbox(p),
+      },
     };
   }
 
@@ -141,36 +143,27 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
     if (job === 'create') {
       mkdirSync(p.cwd, { mode: 0o700 });
       p.identity = identity(p.cwd);
-      if (revision) {
-        p.box = await boxPlan(revision);
-        persist();
-        await provision(p.box);
-      }
+      if (storage) await storage.create(p, persist);
     } else if (job === 'archive') {
       if (!p.identity || identity(p.cwd) !== p.identity) throw busy();
-      const generation = p.box && (await backupBox(p.box));
+      const releaseStorage = storage && (await storage.prepareArchive(p));
       p.snapshot = await snapshot(p.cwd, archives);
       persist();
       if (identity(archives) !== archiveKey) throw Error('Archive storage changed');
-      if (p.box && generation) await releaseBox(p.box, generation);
+      if (releaseStorage) await releaseStorage();
       await release(p.cwd, p.identity, archives, p.snapshot);
       p.archived = true;
     } else if (p.archived) {
       if (!p.snapshot) throw busy();
-      if (p.box) {
-        p.candidate = await boxPlan(p.box.revisionId, p.box);
-        persist();
-        await provision(p.candidate, p.box);
-      }
+      if (storage) await storage.prepareRestore(p, persist);
       p.identity = await recover(p.cwd, archives, p.snapshot);
-      if (p.candidate) p.box = p.candidate;
-      delete p.candidate;
+      storage?.finishRestore(p);
       p.archived = false;
     }
   }
 
   function start(p: ProjectState, job: Job) {
-    if (running || counts.has(p.name) || p.job) throw busy();
+    if (running || p.job || (job !== 'archive' && counts.has(p.name))) throw busy();
     p.job = job;
     try {
       persist();
@@ -216,7 +209,6 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
         throw busy();
       if (template && (!source || source.name === fixed))
         throw new DriverError('Unknown COCELL_PROJECT_TEMPLATE');
-      if (bindings && !revision) throw new DriverError('Set COCELL_PROJECT_REVISION for Cellbox');
       p = {
         name,
         cwd: join(data, name),
@@ -236,7 +228,7 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
       if (
         p.failed &&
         p.job === 'archive' &&
-        !p.box &&
+        !hasDriverState(p) &&
         action === 'restore' &&
         identity(p.cwd) === p.identity
       ) {
@@ -290,13 +282,12 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
           !p.job &&
           p.completedAt != null &&
           Date.now() - p.completedAt >= day &&
-          !counts.has(p.name) &&
           (p.managed || current(p.name)?.cwd === p.cwd)
         )
           start(p, 'archive');
         if (p.managed) items.push(view(p));
       }
-      publishBindings(items);
+      storage?.publish(items);
       items.push({
         name: control,
         cwd: root,

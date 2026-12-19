@@ -2,6 +2,7 @@ import { request as http } from 'node:http';
 import { request as https } from 'node:https';
 import { connectionOptions, token } from './transport.ts';
 import { loadClientConfig } from './client.ts';
+export { openExec } from './client.ts';
 
 export class ApiError extends Error {
   status: number;
