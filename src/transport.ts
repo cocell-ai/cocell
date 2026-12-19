@@ -7,6 +7,11 @@ export const validName = (value: unknown): value is string =>
 export const validToken = (value: unknown): value is string =>
   typeof value === 'string' && /^[!-~]+$/.test(value);
 
+export function fileReader(project: string, commands: string[]) {
+  if (project === 'admin' && commands.includes('cocell-admin-read')) return 'cocell-admin-read';
+  if (commands.includes('cocell-read')) return 'cocell-read';
+}
+
 export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_WEB_TOKEN') {
   const value = process.env[key];
   if (!validToken(value))

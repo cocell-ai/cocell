@@ -43,7 +43,7 @@ export function cellbox(
   process.env.CELLBOX_PROJECTS_FILE = bindings;
 
   // The connector starts local processes even when their project has a Box binding.
-  const processDriver = host(load);
+  const processDriver = { ...host(load), localFiles: undefined };
   return revision
     ? { ...processDriver, projectStorage: projectStorage(device, bindings, revision) }
     : processDriver;

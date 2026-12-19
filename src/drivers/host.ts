@@ -9,7 +9,7 @@ import { commands, DriverError, type Driver, type IO, type Project } from './dri
 export function host(load: () => Project[]): Driver {
   if (process.platform === 'win32')
     throw new Error('Connector requires POSIX process groups. Use WSL on Windows.');
-  return { supportsPty: true, list: async () => load(), exec };
+  return { supportsPty: true, localFiles: true, list: async () => load(), exec };
 }
 
 export function hostProjects(items: unknown) {

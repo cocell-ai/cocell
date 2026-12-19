@@ -53,10 +53,13 @@ export function reply(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value));
 }
 
+export type ProjectFile = { path: string; download: boolean };
+
 type Operations = {
   online(id: string): boolean;
   change(id: string, change: Change): Promise<unknown>;
   project(id: string, name: string, action: string, res: ServerResponse): Promise<unknown>;
+  file(id: string, name: string, file: ProjectFile, res: ServerResponse): Promise<void>;
 };
 
 export async function management(
@@ -66,13 +69,38 @@ export async function management(
   actor: Identity,
   ops: Operations,
 ) {
-  const parts = req.url!.slice(1).split('/');
+  const url = req.url!;
+  const queryAt = url.indexOf('?');
+  const parts = url.slice(1, queryAt < 0 ? undefined : queryAt).split('/');
   const [version, resource, id, name, action] = parts;
   const method = req.method;
   const count = parts.length;
   const scopeId = scope(actor);
   const missing = new Problem(404, 'Unknown endpoint');
   if (version !== 'v1' || !parts.every(validName)) throw missing;
+  if (
+    method === 'GET' &&
+    resource === 'projects' &&
+    action === 'files' &&
+    (count === 5 || (count === 6 && parts[5] === 'content'))
+  ) {
+    if (scopeId && scopeId !== id) throw new Problem(403, 'Outside device scope');
+    const query = new URLSearchParams(queryAt < 0 ? '' : url.slice(queryAt + 1));
+    const paths = query.getAll('path');
+    const path = paths[0] ?? '';
+    const download = count === 6;
+    if (
+      [...query.keys()].some((key) => key !== 'path') ||
+      paths.length > 1 ||
+      (download && !path) ||
+      path.length > 4096 ||
+      /[\\\x00-\x1f\x7f]/.test(path) ||
+      (path && path.split('/').some((part) => !part || part === '.' || part === '..'))
+    )
+      throw new Problem(400, 'Expected a relative project path');
+    return ops.file(id, name, { path, download }, res);
+  }
+  if (queryAt >= 0) throw missing;
   if (method === 'GET' && resource === 'me' && count === 2)
     return { kind: actor.id ? 'device' : 'web', ...actor };
   if (resource === 'devices') {

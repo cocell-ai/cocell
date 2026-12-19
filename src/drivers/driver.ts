@@ -7,6 +7,7 @@ export interface Project {
   cwd: string;
   commands: Map<string, string>;
   internal?: boolean;
+  localFiles?: true;
   lifecycle?: {
     managed: boolean;
     status: 'active' | 'completed' | 'archived' | 'pending' | 'failed';
@@ -29,6 +30,7 @@ export interface IO {
 
 export interface Driver {
   supportsPty?: boolean;
+  localFiles?: true;
   list(): Promise<Project[]>;
   exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
 }
