@@ -1,6 +1,6 @@
 import { request as http, type IncomingMessage } from 'node:http';
 import { request as https } from 'node:https';
-import { connectionOptions, token, validName } from './transport.ts';
+import { connectionOptions, token, validName, type RemoteConnection } from './transport.ts';
 import { loadClientConfig } from './client.ts';
 export { openExec } from './client.ts';
 
@@ -12,31 +12,49 @@ export class ApiError extends Error {
   }
 }
 
-function requestApi(path: string, method = 'GET', data?: object, signal?: AbortSignal, timeout = 20000) {
-  loadClientConfig();
-  const { url, tls } = connectionOptions('/v1/' + path);
-  const secure = url.protocol === 'wss:';
-  url.protocol = secure ? 'https:' : 'http:';
-  const credential = token(
-    process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_WEB_TOKEN',
-  );
+function requestApi(
+  path: string,
+  method = 'GET',
+  data?: object,
+  signal?: AbortSignal,
+  timeout = 20000,
+  socketPath?: string,
+  connection?: RemoteConnection,
+) {
   const body = data ? JSON.stringify(data) : undefined;
   const deadline = AbortSignal.timeout(timeout);
+  const endpoint = '/v1/' + path;
   return new Promise<IncomingMessage>((resolve, reject) => {
-    const req = (secure ? https : http)(
-      url,
-      {
+    const options = { method, signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }),
+    };
+    function response(res: IncomingMessage) {
+      res.on('error', reject);
+      resolve(res);
+    }
+    let req;
+    if (socketPath) req = http({ ...options, socketPath, path: endpoint, headers }, response);
+    else {
+      if (!connection) loadClientConfig();
+      const { url, tls } = connectionOptions(endpoint, connection);
+      const secure = url.protocol === 'wss:';
+      url.protocol = secure ? 'https:' : 'http:';
+      const credential = connection?.credential ?? token(
+        process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_WEB_TOKEN',
+      );
+      req = (secure ? https : http)(url, {
+        ...options,
         ...tls,
-        method,
-        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        headers: { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
-      },
-      (res) => {
-        res.on('error', reject);
-        resolve(res);
-      },
-    );
-    req.on('error', reject);
+        headers: { ...headers, Authorization: 'Bearer ' + credential },
+      }, response);
+    }
+    req.on('error', (error: NodeJS.ErrnoException) => {
+      if (socketPath && (error.code === 'ECONNREFUSED' || error.code === 'ENOENT'))
+        reject(Error('Local daemon is offline. Check ' + socketPath + ' and start cocelld.'));
+      else reject(error);
+    });
     req.end(body);
   });
 }
@@ -61,6 +79,14 @@ async function readJson<T>(res: IncomingMessage): Promise<T> {
 
 export async function api<T = any>(path: string, method = 'GET', data?: object, signal?: AbortSignal) {
   return readJson<T>(await requestApi(path, method, data, signal));
+}
+
+export function centerApi<T>(connection: RemoteConnection, path: string, method = 'GET', data?: object, signal?: AbortSignal) {
+  return requestApi(path, method, data, signal, 20000, undefined, connection).then(readJson<T>);
+}
+
+export function daemonApi<T>(socketPath: string, path: string, method = 'GET', data?: object) {
+  return requestApi(path, method, data, undefined, 20000, socketPath).then(readJson<T>);
 }
 
 export type DeviceRole = 'normal' | 'admin';
@@ -101,8 +127,8 @@ export function whoAmI() {
   return api<ClientIdentity>('me');
 }
 
-export function listDevices() {
-  return api<DeviceInfo[]>('devices');
+export function listDevices(socketPath?: string) {
+  return businessApi<DeviceInfo[]>('devices', socketPath);
 }
 
 export function createDevice(id: string, role?: DeviceRole) {
@@ -126,8 +152,12 @@ export function revokeDevice(id: string) {
   return api<DeviceRecord>(devicePath(id) + '/token', 'DELETE');
 }
 
-export function listProjects() {
-  return api<ProjectInfo[]>('projects');
+function businessApi<T>(path: string, socketPath?: string, method = 'GET', data?: object) {
+  return requestApi(path, method, data, undefined, 20000, socketPath).then(readJson<T>);
+}
+
+export function listProjects(socketPath?: string) {
+  return businessApi<ProjectInfo[]>('projects', socketPath);
 }
 
 function projectTarget(target: string) {
@@ -136,15 +166,15 @@ function projectTarget(target: string) {
   return parts;
 }
 
-export function inspectProject(target: string) {
+export function inspectProject(target: string, socketPath?: string) {
   projectTarget(target);
-  return api<ProjectInfo>('projects/' + target);
+  return businessApi<ProjectInfo>('projects/' + target, socketPath);
 }
 
-export function changeProject(target: string, action: ProjectChange) {
+export function changeProject(target: string, action: ProjectChange, socketPath?: string) {
   const [device, name] = projectTarget(target);
-  if (action === 'create') return api<ProjectLifecycle>('projects', 'POST', { device, name });
-  return api<ProjectLifecycle>('projects/' + target + '/' + action, 'POST');
+  if (action === 'create') return businessApi<ProjectLifecycle>('projects', socketPath, 'POST', { device, name });
+  return businessApi<ProjectLifecycle>('projects/' + target + '/' + action, socketPath, 'POST');
 }
 
 export function listProjectFiles(target: string, path = '', signal?: AbortSignal) {

@@ -1,13 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 
-const clientHelp = `Use COCELL_DEVICE_TOKEN for one device or COCELL_WEB_TOKEN for global administration.
-The device token takes precedence and allows running programs as the Connector user.
-With no client variables set, clients read ~/.config/cocell/client.env
-(or $XDG_CONFIG_HOME/cocell/client.env, mode 600). Set COCELL_URL and one token
-there, plus both TLS file paths if required. Any client variable disables this file.
-Set COCELL_URL for a remote server (wss://).
-For mutual TLS set COCELL_CLIENT_CERT and COCELL_CLIENT_KEY to PEM file paths.`;
+const clientHelp = `Start cocelld to use the CLI. For remote operations, run cocell login --server URL.
+Use a device token for its permitted scope or a Web token for global administration.`;
 const help = new Map([
   [
     'login',
@@ -70,7 +65,7 @@ cocell project remove NAME
 cocell project create|inspect|complete|archive|restore DEVICE/NAME
 
 Normal devices manage their own projects. Admin devices and Web credentials can manage all.
-Use local/NAME for the Host Connector registered on this machine with the current Server.
+Use local/NAME for the Host Connector on this machine.
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
 COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
 Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
@@ -103,6 +98,7 @@ ${clientHelp}`,
 ]);
 const usage =
   [...help.values()].map((text) => text.split('\n\n')[0]).join('\n') +
+  '\nStart cocelld before running CLI operations.' +
   '\ncocell --version\nRun cocell COMMAND --help for details.';
 
 async function main() {
@@ -119,10 +115,13 @@ async function main() {
     ['device', 'login', 'whoami', 'list'].includes(command) ||
     (command === 'project' &&
       ['create', 'complete', 'archive', 'restore', 'inspect'].includes(args[0]))
-  )
-    return (await import('./manage-cli.ts')).manage(command, args);
+  ) {
+    const socketPath = (await import('./local-socket.ts')).localClientSocket();
+    return (await import('./manage-cli.ts')).manage(command, args, socketPath);
+  }
   if (command === 'project' && args[0] === 'register') args[0] = 'add';
-  if (command === 'project') return (await import('./device.ts')).project(args);
+  if (command === 'project')
+    return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (
     command === 'connect' &&
     (!args.length || (args[0].startsWith('-') && args[0] !== '--driver'))
@@ -136,8 +135,8 @@ async function main() {
     const tty = args[0] === '-it';
     if (tty) args.shift();
     if (args[1] === '--' && args[2]) {
-      const { cliTarget } = await import('./cli-target.ts');
-      return (await import('./client.ts')).exec(cliTarget(args[0]), args[2], args.slice(3), tty);
+      const socketPath = (await import('./local-socket.ts')).localClientSocket();
+      return (await import('./client.ts')).exec(args[0], args[2], args.slice(3), tty, socketPath);
     }
   }
   throw new Error(help.get(command) ?? usage);

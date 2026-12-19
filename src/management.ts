@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Change, Identity, Store } from './store.ts';
 import { validName, validToken } from './transport.ts';
+import { isProjectAction, type ProjectOperation, type ProjectResult } from './project-operation.ts';
 
 export class Problem extends Error {
   status: number;
@@ -33,7 +34,7 @@ export function authorization(store: Store, webToken: string) {
   };
 }
 
-async function input(req: IncomingMessage) {
+export async function input(req: IncomingMessage) {
   let text = '';
   req.setEncoding('utf8');
   for await (const chunk of req) {
@@ -55,20 +56,27 @@ export function reply(res: ServerResponse, status: number, value: unknown) {
 
 export type ProjectFile = { path: string; download: boolean };
 
-type Operations = {
-  online(id: string): boolean;
-  projects(scope: string | null): { device: string; project: string }[];
-  change(id: string, change: Change): Promise<unknown>;
-  project(id: string, name: string, action: string, res: ServerResponse): Promise<unknown>;
-  file(id: string, name: string, file: ProjectFile, res: ServerResponse): Promise<void>;
+export function projectOperationValue(result: ProjectResult) {
+  if (result.ok) return result.lifecycle;
+  throw new Problem(409, result.error === 'unavailable' ? 'Lifecycle unavailable' : 'Project busy, invalid or unavailable');
+}
+
+type ProjectOperations = {
+  projects(scope: string | null, name?: string): { device: string; project: string }[] | Promise<{ device: string; project: string }[]>;
+  project(id: string, operation: ProjectOperation, res: ServerResponse): Promise<unknown>;
+  file?(id: string, name: string, file: ProjectFile, res: ServerResponse): Promise<void>;
 };
 
-export async function management(
+type Operations = ProjectOperations & {
+  online(id: string): boolean;
+  change(id: string, change: Change): Promise<unknown>;
+};
+
+export async function manageProjects(
   req: IncomingMessage,
   res: ServerResponse,
-  store: Store,
-  actor: Identity,
-  ops: Operations,
+  scopeId: string | null,
+  ops: ProjectOperations,
 ) {
   const url = req.url!;
   const queryAt = url.indexOf('?');
@@ -76,15 +84,14 @@ export async function management(
   const [version, resource, id, name, action] = parts;
   const method = req.method;
   const count = parts.length;
-  const scopeId = scope(actor);
   const missing = new Problem(404, 'Unknown endpoint');
-  if (version !== 'v1' || !parts.every(validName)) throw missing;
+  if (version !== 'v1' || resource !== 'projects' || !parts.every(validName)) throw missing;
   if (
     method === 'GET' &&
-    resource === 'projects' &&
     action === 'files' &&
     (count === 5 || (count === 6 && parts[5] === 'content'))
   ) {
+    if (!ops.file) throw missing;
     if (scopeId && scopeId !== id) throw new Problem(403, 'Outside device scope');
     const query = new URLSearchParams(queryAt < 0 ? '' : url.slice(queryAt + 1));
     const paths = query.getAll('path');
@@ -102,58 +109,75 @@ export async function management(
     return ops.file(id, name, { path, download }, res);
   }
   if (queryAt >= 0) throw missing;
-  if (method === 'GET' && resource === 'me' && count === 2)
-    return { kind: actor.id ? 'device' : 'web', ...actor };
-  if (resource === 'devices') {
-    if (method === 'GET' && count === 2) {
-      const rows = await store.devices(scopeId);
-      return rows.map((d) => ({ ...d, online: ops.online(d.id) }));
-    }
-    if (actor.role !== 'admin') throw new Problem(403, 'Admin required');
-    const create = method === 'POST' && count === 2;
-    const update = method === 'PATCH' && count === 3;
-    const rotate = method === 'POST' && count === 4 && name === 'rotate';
-    const revoke = method === 'DELETE' && count === 4 && name === 'token';
-    if (!create && !update && !rotate && !revoke) throw missing;
-    const body = await input(req);
-    const device = create ? body.id : id;
-    if (!validName(device)) throw new Problem(400, 'Invalid device ID');
-    const role = create && body.role === undefined ? 'normal' : body.role;
-    if ((create || update) && role !== 'normal' && role !== 'admin')
-      throw new Problem(400, 'Expected normal or admin');
-    const secret = create || rotate ? randomBytes(32).toString('hex') : undefined;
-    const change: Change = create
-      ? { action: 'create', role, hash: digest(secret!) }
-      : rotate
-        ? { action: 'rotate', hash: digest(secret!) }
-        : update
-          ? { action: 'update', role }
-          : { action: 'revoke' };
-    const row = await ops.change(device, change);
-    if (!row) throw new Problem(create ? 409 : 404, create ? 'Device exists' : 'Unknown device');
-    return { ...row, token: secret };
-  }
-  if (resource !== 'projects') throw missing;
   if (method === 'GET' && (count === 2 || count === 4)) {
     if (id && scopeId && scopeId !== id) throw new Problem(403, 'Outside device scope');
-    const items = ops.projects(id || scopeId).map((project) => ({ ...project, online: true }));
+    const items = (await ops.projects(id || scopeId, name)).map((project) => ({ ...project, online: true }));
     if (!id) return items.sort((a, b) => a.device.localeCompare(b.device) || a.project.localeCompare(b.project));
     const item = items.find((p) => p.project === name);
     if (!item) throw new Problem(404, 'Unknown project');
     return item;
   }
   if (method !== 'POST') throw missing;
-  let target = id,
-    project = name,
-    op = action;
+  let target = id;
+  let operation: ProjectOperation;
   if (count === 2) {
     const body = await input(req);
     target = body.device;
-    project = body.name;
-    op = 'create';
-    if (!validName(target) || !validName(project))
+    if (!validName(target) || !validName(body.name))
       throw new Problem(400, 'Expected device and name');
-  } else if (count !== 5 || !['complete', 'archive', 'restore'].includes(action)) throw missing;
+    operation = { project: body.name, action: 'create' };
+  } else {
+    if (count !== 5 || !isProjectAction(action) || action === 'create') throw missing;
+    operation = { project: name, action };
+  }
   if (scopeId && scopeId !== target) throw new Problem(403, 'Outside device scope');
-  return ops.project(target, project, op, res);
+  return ops.project(target, operation, res);
+}
+
+export async function management(
+  req: IncomingMessage,
+  res: ServerResponse,
+  store: Store,
+  actor: Identity,
+  ops: Operations,
+) {
+  const url = req.url!;
+  const scopeId = scope(actor);
+  if (/^\/v1\/projects(?:[/?]|$)/.test(url)) return manageProjects(req, res, scopeId, ops);
+  const parts = url.slice(1).split('/');
+  const [version, resource, id, name] = parts;
+  const method = req.method;
+  const count = parts.length;
+  const missing = new Problem(404, 'Unknown endpoint');
+  if (version !== 'v1' || !parts.every(validName)) throw missing;
+  if (method === 'GET' && resource === 'me' && count === 2)
+    return { kind: actor.id ? 'device' : 'web', ...actor };
+  if (resource !== 'devices') throw missing;
+  if (method === 'GET' && count === 2) {
+    const rows = await store.devices(scopeId);
+    return rows.map((d) => ({ ...d, online: ops.online(d.id) }));
+  }
+  if (actor.role !== 'admin') throw new Problem(403, 'Admin required');
+  const create = method === 'POST' && count === 2;
+  const update = method === 'PATCH' && count === 3;
+  const rotate = method === 'POST' && count === 4 && name === 'rotate';
+  const revoke = method === 'DELETE' && count === 4 && name === 'token';
+  if (!create && !update && !rotate && !revoke) throw missing;
+  const body = await input(req);
+  const device = create ? body.id : id;
+  if (!validName(device)) throw new Problem(400, 'Invalid device ID');
+  const role = create && body.role === undefined ? 'normal' : body.role;
+  if ((create || update) && role !== 'normal' && role !== 'admin')
+    throw new Problem(400, 'Expected normal or admin');
+  const secret = create || rotate ? randomBytes(32).toString('hex') : undefined;
+  const change: Change = create
+    ? { action: 'create', role, hash: digest(secret!) }
+    : rotate
+      ? { action: 'rotate', hash: digest(secret!) }
+      : update
+        ? { action: 'update', role }
+        : { action: 'revoke' };
+  const row = await ops.change(device, change);
+  if (!row) throw new Problem(create ? 409 : 404, create ? 'Device exists' : 'Unknown device');
+  return { ...row, token: secret };
 }

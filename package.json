@@ -17,10 +17,11 @@
     "./api": "./dist/api.js"
   },
   "bin": {
-    "cocell": "dist/cli.js"
+    "cocell": "dist/cli.js",
+    "cocelld": "dist/cocelld.js"
   },
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "tsc && chmod +x dist/cli.js dist/cocelld.js",
     "typecheck": "tsc --noEmit",
     "cocell": "node src/cli.ts",
     "install:cli": "pnpm build && node scripts/install-cli.mjs",

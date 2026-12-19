@@ -46,8 +46,8 @@ export function clientSettings() {
   return values;
 }
 
-export function savedLocalDevice() {
-  const contents = readPrivate(localDeviceFile) ?? readPrivate(deviceFile);
+export function savedLocalDevice({ legacy = true } = {}) {
+  const contents = readPrivate(localDeviceFile) ?? (legacy ? readPrivate(deviceFile) : undefined);
   if (contents !== undefined) {
     try {
       const { device, url } = JSON.parse(contents);

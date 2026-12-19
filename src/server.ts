@@ -3,16 +3,16 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { Duplex } from 'node:stream';
 import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
-import { authorization, management, Problem, reply, scope, type ProjectFile } from './management.ts';
+import { authorization, management, Problem, projectOperationValue, reply, scope, type ProjectFile } from './management.ts';
 import type { Project as DriverProject } from './drivers/driver.ts';
-import { fileReader, token, validName } from './transport.ts';
+import { fileReader, relay, token, validName } from './transport.ts';
 import { attachment, forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
+import { readProjectResult, type ProjectOperation } from './project-operation.ts';
 
 interface Project {
   cwd: string;
   commands: string[];
-  internal?: boolean;
   lifecycle?: DriverProject['lifecycle'];
   capabilities?: { files?: true; ports?: true };
 }
@@ -35,6 +35,8 @@ function parseProjects(raw: string) {
     if (
       !validName(item?.name) ||
       projects.has(item.name) ||
+      // Older Connectors published an internal command as a project.
+      item.internal === true ||
       typeof item.cwd !== 'string' ||
       !item.cwd ||
       !Array.isArray(item.commands) ||
@@ -57,7 +59,6 @@ function parseProjects(raw: string) {
     projects.set(item.name, {
       cwd: item.cwd,
       commands: item.commands,
-      internal: item.internal === true || undefined,
       ...(files || ports ? { capabilities: { files, ports } } : {}),
       ...(l && {
         lifecycle: {
@@ -88,7 +89,7 @@ function availableReader(name: string, project: Project) {
 
 function previewAvailable(project: Project) {
   const status = project.lifecycle?.status;
-  return !project.internal && (!status || status === 'active' || status === 'completed');
+  return !status || status === 'active' || status === 'completed';
 }
 
 function downloadHeaders(res: ServerResponse, path: string) {
@@ -135,9 +136,7 @@ export function listen(store: Store, web: string, port: number) {
     const items = [];
     for (const [device, entry] of devices) {
       if (scopeId && device !== scopeId) continue;
-      for (const [project, { internal, ...details }] of entry.projects) {
-        if (!internal) items.push({ device, project, ...details });
-      }
+      for (const [project, details] of entry.projects) items.push({ device, project, ...details });
     }
     return items;
   }
@@ -172,9 +171,9 @@ export function listen(store: Store, web: string, port: number) {
             writing = false;
           }
         },
-        project(id, name, action, response) {
+        project(id, operation, response) {
           guard(version);
-          return lifecycle(id, name, action, response);
+          return projectOperation(id, operation, response);
         },
         file(id, name, file, response) {
           guard(version);
@@ -241,7 +240,7 @@ export function listen(store: Store, web: string, port: number) {
     const device = devices.get(id);
     if (!device) throw new Problem(409, 'Device offline');
     const project = device.projects.get(name);
-    if (!project || project.internal) throw new Problem(404, 'Unknown project');
+    if (!project) throw new Problem(404, 'Unknown project');
     function permits(p: Project) {
       return previewAvailable(p) && p.capabilities?.ports === true;
     }
@@ -310,7 +309,7 @@ export function listen(store: Store, web: string, port: number) {
     const device = devices.get(id);
     if (!device) throw new Problem(409, 'Device offline');
     const project = device.projects.get(name);
-    if (!project || project.internal) throw new Problem(404, 'Unknown project');
+    if (!project) throw new Problem(404, 'Unknown project');
     const reader = availableReader(name, project);
     if (!reader) {
       const permits = (p: Project) => previewAvailable(p) && p.capabilities?.files === true && !availableReader(name, p);
@@ -415,32 +414,17 @@ export function listen(store: Store, web: string, port: number) {
     });
   }
 
-  // Reuse the Connector's internal lifecycle command, keeping filesystem work off the server.
-  function lifecycle(id: string, name: string, action: string, res: ServerResponse) {
+  function projectOperation(id: string, operation: ProjectOperation, res: ServerResponse) {
     const device = devices.get(id);
     if (!device) throw new Problem(409, 'Device offline');
-    const project = 'cocell-projects';
-    const control = device.projects.get(project);
-    if (!control?.internal || !control.commands.includes('project'))
-      throw new Problem(409, 'Lifecycle unavailable');
-    if (name === project) throw new Problem(400, 'Reserved project');
     if (res.destroyed) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      let body = '';
-      let finished = false;
-      function finish(error?: Problem, value?: unknown) {
-        if (finished) return;
-        finished = true;
-        close();
-        if (error) reject(error);
-        else resolve(value);
-      }
-      const close = streams.open(device.socket, { project, name: 'project' }, {
+      const close = streams.open(device.socket, { kind: 'projectOperation', ...operation }, {
         caller: res,
         timeout: 15000,
         gracefulClose: true,
         ended(reason) {
-          finish(
+          reject(
             reason === 'timeout'
               ? new Problem(504, 'Project operation timed out, inspect before retrying')
               : new Problem(502, 'Connection closed, inspect project state'),
@@ -448,24 +432,17 @@ export function listen(store: Store, web: string, port: number) {
         },
         attach(socket) {
           function output(raw: RawData, binary: boolean) {
-            if (finished) return;
-            if (binary) {
-              const data = raw as Buffer;
-              if (data[0] === 1) body += data.subarray(1).toString();
-              if (body.length > 16384) finish(new Problem(502, 'Invalid project response'));
-              return;
-            }
-            if (raw.toString() !== '0')
-              return finish(new Problem(409, 'Project busy, invalid or unavailable'));
+            if (!close()) return;
+            const result = !binary && (raw as Buffer).length <= 16384 && readProjectResult(raw.toString());
+            if (!result) return reject(new Problem(502, 'Invalid project response'));
             try {
-              finish(undefined, JSON.parse(body));
-            } catch {
-              finish(new Problem(502, 'Invalid project response'));
+              resolve(projectOperationValue(result));
+            } catch (error) {
+              reject(error);
             }
           }
-          socket.on('message', output);
-          socket.send(JSON.stringify([action, name]));
-          socket.send('eof');
+          socket.once('message', output);
+          socket.send('ready');
           return () => { socket.off('message', output); };
         },
       });
@@ -531,7 +508,7 @@ export function listen(store: Store, web: string, port: number) {
     if (route === 'open') {
       const device = devices.get(id);
       const info = device?.projects.get(target);
-      if (!device || !info || info.internal) return socket.close(1008, 'Unknown device or project');
+      if (!device || !info) return socket.close(1008, 'Unknown device or project');
       streams.open(device.socket, { project: target, name }, {
         caller: socket,
         timeout: 10000,
@@ -559,16 +536,4 @@ export function listen(store: Store, web: string, port: number) {
       return socket.close(1008, 'Unknown ticket');
   });
   return http.listen(port, process.env.COCELL_BIND ?? '127.0.0.1');
-}
-
-function relay(source: WebSocket, destination: WebSocket) {
-  function forward(data: RawData, binary: boolean) {
-    source.pause();
-    destination.send(data, { binary }, (error) => {
-      if (error) source.terminate();
-      else source.resume();
-    });
-  }
-  source.on('message', forward);
-  return () => { source.off('message', forward); };
 }

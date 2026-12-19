@@ -2,12 +2,12 @@ import { isAbsolute } from 'node:path';
 import type { PassThrough } from 'node:stream';
 import { validName } from '../transport.ts';
 import type { PreviewTarget } from '../preview-stream.ts';
+import type { ProjectLifecycle, ProjectOperation } from '../project-operation.ts';
 
 export interface Project {
   name: string;
   cwd: string;
   commands: Map<string, string>;
-  internal?: boolean;
   localFiles?: true;
   lifecycle?: {
     managed: boolean;
@@ -39,6 +39,7 @@ export interface Driver {
   };
   list(): Promise<Project[]>;
   exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
+  changeProject?(operation: ProjectOperation): ProjectLifecycle;
 }
 
 export function commands(items: unknown) {
