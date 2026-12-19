@@ -1,7 +1,11 @@
-import { request as http, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
+import { request as http, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
 import { request as https } from 'node:https';
+import type { Duplex } from 'node:stream';
 import { connectionOptions, token, validName, type RemoteConnection } from './transport.ts';
 import { loadClientConfig } from './client.ts';
+import { centerPreviewTarget, proxyDaemonService } from './daemon-preview.ts';
+import { Problem } from './management.ts';
+import { validPort, validServicePath } from './preview-stream.ts';
 export { openExec } from './client.ts';
 
 export class ApiError extends Error {
@@ -37,8 +41,10 @@ function requestApi(
       resolve(res);
     }
     let req;
-    if (socketPath) req = http({ ...options, socketPath, path: endpoint, headers }, response);
-    else {
+    if (socketPath !== undefined) {
+      if (!socketPath) throw Error('Expected a daemon socket path');
+      req = http({ ...options, socketPath, path: endpoint, headers }, response);
+    } else {
       if (!connection) loadClientConfig();
       const { url, tls } = connectionOptions(endpoint, connection);
       const secure = url.protocol === 'wss:';
@@ -162,6 +168,11 @@ export function listProjects(socketPath?: string) {
   return businessApi<ProjectInfo[]>('projects', socketPath);
 }
 
+export function listDeviceProjects(device: string, socketPath?: string) {
+  if (!validName(device)) throw Error('Expected a device name');
+  return businessApi<ProjectInfo[]>('projects/' + device, socketPath);
+}
+
 function projectTarget(target: string) {
   const parts = target.split('/');
   if (parts.length !== 2 || !parts.every(validName)) throw Error('Expected DEVICE/PROJECT');
@@ -200,4 +211,36 @@ export async function openProjectFile(target: string, path: string, signal?: Abo
   const response = await requestApi(fileEndpoint(target, path, true), 'GET', undefined, signal, 25000, socketPath);
   if (response.statusCode !== 200 && response.statusCode !== 206) await readJson(response);
   return response;
+}
+
+export type ProjectServiceOptions = {
+  socketPath?: string;
+  path?: string;
+  head?: Buffer;
+  signal?: AbortSignal;
+  responseHeaders?: (headers: IncomingHttpHeaders, status: number) => IncomingHttpHeaders;
+};
+
+export async function proxyProjectService(target: string, port: number, req: IncomingMessage,
+  out: ServerResponse | Duplex, options: ProjectServiceOptions = {}) {
+  projectTarget(target);
+  const { socketPath, head, signal, responseHeaders, path = req.url ?? '' } = options;
+  if (!validPort(port) || !validServicePath(path)) throw new ApiError(400, 'Invalid project service route');
+  const upgrade = head !== undefined;
+  if (upgrade === ('writeHead' in out) || (upgrade && req.headers.upgrade?.toLowerCase() !== 'websocket'))
+    throw new ApiError(400, 'Expected WebSocket upgrade');
+  const endpoint = '/v1/projects/' + target + '/services/' + port + path;
+  const exchange = { req, out, head, signal, responseHeaders };
+  try {
+    if (socketPath !== undefined) {
+      if (!socketPath) throw Error('Expected a daemon socket path');
+      return await proxyDaemonService(exchange, { socketPath, path: endpoint });
+    }
+    loadClientConfig();
+    return await proxyDaemonService(exchange, centerPreviewTarget(endpoint));
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof Problem) throw new ApiError(error.status, error.message);
+    throw error;
+  }
 }

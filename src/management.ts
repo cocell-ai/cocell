@@ -107,10 +107,10 @@ export async function manageProjects(
     return ops.file(id, name, { path, download }, res);
   }
   if (queryAt >= 0) throw missing;
-  if (method === 'GET' && (count === 2 || count === 4)) {
+  if (method === 'GET' && (count === 2 || count === 3 || count === 4)) {
     if (id && scopeId && scopeId !== id) throw new Problem(403, 'Outside device scope');
     const items = (await ops.projects(id || scopeId, name)).map((project) => ({ ...project, online: true }));
-    if (!id) return items.sort((a, b) => a.device.localeCompare(b.device) || a.project.localeCompare(b.project));
+    if (!name) return items.sort((a, b) => a.device.localeCompare(b.device) || a.project.localeCompare(b.project));
     const item = items.find((p) => p.project === name);
     if (!item) throw new Problem(404, 'Unknown project');
     return item;

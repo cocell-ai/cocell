@@ -4,21 +4,33 @@ import type { Duplex } from 'node:stream';
 import { Problem } from './management.ts';
 import { writePreviewHead } from './preview-http.ts';
 import { previewHeaders, type PreviewTarget } from './preview-stream.ts';
+import { connectionOptions, token, type RemoteConnection } from './transport.ts';
 
 export type PreviewExchange = {
   req: IncomingMessage;
   out: ServerResponse | Duplex;
-  signal: AbortSignal;
+  signal?: AbortSignal;
   head?: Buffer;
+  responseHeaders?: (headers: IncomingHttpHeaders, status: number) => IncomingHttpHeaders;
 };
 
-export function proxyDaemonService({ req, out, signal, head }: PreviewExchange,
-  target: PreviewTarget & { tls?: { cert?: Buffer; key?: Buffer } }) {
+type PreviewUpstream = { path: string; headers?: PreviewTarget['headers'] } &
+  ({ url: URL; tls?: { cert?: Buffer; key?: Buffer } } | { socketPath: string });
+
+export function centerPreviewTarget(path: string, connection?: RemoteConnection): PreviewUpstream {
+  const { url, tls } = connectionOptions('/', connection);
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+  const credential = connection?.credential ?? token(
+    process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_WEB_TOKEN',
+  );
+  return { url, tls, path, headers: { 'x-cocell-authorization': 'Bearer ' + credential } };
+}
+
+export function proxyDaemonService({ req, out, signal, head, responseHeaders }: PreviewExchange, target: PreviewUpstream) {
   if (out.destroyed) return Promise.resolve();
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   const upgrade = head !== undefined;
   const downstream = 'writeHead' in out ? undefined : out;
-  const request = target.url.protocol === 'https:' ? https : http;
 
   return new Promise<void>((resolve, reject) => {
     let response: IncomingMessage | undefined;
@@ -26,20 +38,22 @@ export function proxyDaemonService({ req, out, signal, head }: PreviewExchange,
     let replied = false;
     let done = false;
 
-    const upstream = request(target.url, {
-      ...target.tls,
+    const options = {
       method: req.method,
       path: target.path,
       headers: { ...previewHeaders(req.headers, upgrade), ...target.headers },
-      agent: false,
-    });
+      agent: false as const,
+    };
+    const upstream = 'socketPath' in target
+      ? http({ ...options, socketPath: target.socketPath })
+      : (target.url.protocol === 'https:' ? https : http)(target.url, { ...options, ...target.tls });
     const timer = setTimeout(() => finish(new Problem(504, 'Project preview response timed out')), 60000);
 
     function broken() {
       finish(new Problem(502, 'Project service connection closed'));
     }
     function canceled() {
-      finish(signal.reason instanceof Problem ? signal.reason : new Problem(502, 'Project service connection closed'));
+      finish(signal?.reason instanceof Problem ? signal.reason : new Problem(502, 'Project service connection closed'));
     }
     function earlyEnd() {
       out.destroy();
@@ -55,7 +69,7 @@ export function proxyDaemonService({ req, out, signal, head }: PreviewExchange,
     }
     function sendHead(status: number, headers: IncomingHttpHeaders) {
       try {
-        writePreviewHead(out, status, headers);
+        writePreviewHead(out, status, responseHeaders ? responseHeaders(headers, status) : headers);
         replied = true;
         clearTimeout(timer);
         return true;
@@ -68,7 +82,7 @@ export function proxyDaemonService({ req, out, signal, head }: PreviewExchange,
       if (done) return;
       done = true;
       clearTimeout(timer);
-      signal.removeEventListener('abort', canceled);
+      signal?.removeEventListener('abort', canceled);
       out.off('end', earlyEnd).off('close', outputClosed).off('finish', outputFinished);
       req.unpipe(upstream);
       upstream.destroy();
@@ -84,7 +98,7 @@ export function proxyDaemonService({ req, out, signal, head }: PreviewExchange,
     }
 
     out.once('close', outputClosed);
-    signal.addEventListener('abort', canceled, { once: true });
+    signal?.addEventListener('abort', canceled, { once: true });
     upstream.once('error', broken);
     upstream.once('response', (incoming) => {
       response = incoming;

@@ -40,7 +40,8 @@ function execSocket(target: string, command: string, socketPath?: string) {
   if (parts.length !== 2 || !parts.every(validName) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
   const path = '/v1/exec/' + target + '/' + command;
-  if (socketPath) {
+  if (socketPath !== undefined) {
+    if (!socketPath) throw new Error('Expected a daemon socket path');
     const socket = new WebSocket('ws://localhost' + path, {
       createConnection: () => connectSocket({ path: socketPath }),
       handshakeTimeout: 8000,
@@ -59,9 +60,9 @@ function exitCode(data: Buffer) {
   return /^\d{1,3}$/.test(code) && Number(code) <= 255 ? Number(code) : undefined;
 }
 
-export function openExec(target: string, command: string, args: string[], signal?: AbortSignal) {
+export function openExec(target: string, command: string, args: string[], signal?: AbortSignal, socketPath?: string) {
   signal?.throwIfAborted();
-  const socket = execSocket(target, command);
+  const socket = execSocket(target, command, socketPath);
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();

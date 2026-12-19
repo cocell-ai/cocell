@@ -149,8 +149,9 @@ export async function daemonLocal(device: string, previewPorts?: boolean) {
     const controller = new AbortController();
     const stream = { project, permits: permitsService, cancel: (reason: Problem) => controller.abort(reason) };
     streams.add(stream);
+    const signal = exchange.signal ? AbortSignal.any([exchange.signal, controller.signal]) : controller.signal;
     try {
-      await proxyDaemonService({ ...exchange, signal: AbortSignal.any([exchange.signal, controller.signal]) }, target);
+      await proxyDaemonService({ ...exchange, signal }, target);
     } finally {
       streams.delete(stream);
     }

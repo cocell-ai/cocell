@@ -89,6 +89,7 @@ export async function startDaemon(options: {
       const response = await manageProjects(req, res, null, {
         async projects(scope, name) {
           if (scope && name) return [await backend(scope).inspectProject(scope, name, caller.signal)];
+          if (scope) return isLocal(scope) ? local.listProjects() : remote.listDeviceProjects(scope, caller.signal);
           const items = await local.listProjects();
           const upstream = await remote.listProjects(caller.signal);
           return [...items, ...upstream.filter((entry) => !isLocal(entry.device))];
