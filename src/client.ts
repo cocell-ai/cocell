@@ -1,5 +1,6 @@
 import { clientSettings } from './config.ts';
 import type { WebSocket } from 'ws';
+import { PassThrough } from 'node:stream';
 import { dial, validName, forward } from './transport.ts';
 
 // Select one complete credential set. Never mix saved credentials with a URL override.
@@ -33,14 +34,66 @@ function firstMessage(socket: WebSocket): Promise<string> {
   });
 }
 
-export async function exec(target: string, command: string, args: string[], tty = false) {
-  if (tty && (!process.stdin.isTTY || !process.stdout.isTTY))
-    throw new Error('-it requires a terminal for both stdin and stdout');
+function execSocket(target: string, command: string) {
   const parts = target.split('/');
   if (parts.length !== 2 || !parts.every(validName) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
   loadClientConfig();
-  const socket = dial('/v1/exec/' + target + '/' + command);
+  return dial('/v1/exec/' + target + '/' + command);
+}
+
+function exitCode(data: Buffer) {
+  const code = data.toString();
+  return /^\d{1,3}$/.test(code) && Number(code) <= 255 ? Number(code) : undefined;
+}
+
+export function openExec(target: string, command: string, args: string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const socket = execSocket(target, command);
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const close = () => socket.terminate();
+  signal?.addEventListener('abort', close, { once: true });
+  const done = (async () => {
+    try {
+      if ((await firstMessage(socket)) !== 'ready') throw new Error('Invalid connection response');
+      return await new Promise<number>((resolve, reject) => {
+        socket.once('close', (_, reason) =>
+          reject(signal?.reason ?? new Error(reason.toString() || 'Connection lost')),
+        );
+        socket.on('message', (data: Buffer, binary) => {
+          if (!binary) {
+            const code = exitCode(data);
+            if (code === undefined) reject(new Error('Invalid exit status'));
+            else resolve(code);
+            return;
+          }
+          const output = data[0] === 1 ? stdout : data[0] === 2 ? stderr : undefined;
+          if (!output) return reject(new Error('Invalid output stream'));
+          if (!output.write(data.subarray(1))) {
+            socket.pause();
+            output.once('drain', () => socket.resume());
+          }
+        });
+        socket.send(JSON.stringify(args));
+        forward(stdin, socket);
+      });
+    } finally {
+      signal?.removeEventListener('abort', close);
+      stdin.destroy();
+      stdout.end();
+      stderr.end();
+      close();
+    }
+  })();
+  return { stdin, stdout, stderr, done, close };
+}
+
+export async function exec(target: string, command: string, args: string[], tty = false) {
+  if (tty && (!process.stdin.isTTY || !process.stdout.isTTY))
+    throw new Error('-it requires a terminal for both stdin and stdout');
+  const socket = execSocket(target, command);
   const wasRaw = process.stdin.isRaw;
   const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
   function resize() {
@@ -69,9 +122,9 @@ export async function exec(target: string, command: string, args: string[], tty 
       );
       socket.on('message', (data: Buffer, binary) => {
         if (!binary) {
-          const code = data.toString();
-          if (/^\d{1,3}$/.test(code) && Number(code) <= 255) resolve(Number(code));
-          else reject(new Error('Invalid exit status'));
+          const code = exitCode(data);
+          if (code === undefined) reject(new Error('Invalid exit status'));
+          else resolve(code);
           return;
         }
         if (data[0] !== 1 && data[0] !== 2) return reject(new Error('Invalid output stream'));

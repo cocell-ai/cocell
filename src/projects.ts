@@ -170,7 +170,7 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
   }
 
   function start(p: ProjectState, job: Job) {
-    if (running || counts.has(p.name) || p.job) throw busy();
+    if (running || p.job || (job !== 'archive' && counts.has(p.name))) throw busy();
     p.job = job;
     try {
       persist();
@@ -290,7 +290,6 @@ export function lifecycle(device: string, base: Driver, dir: string, fixed?: str
           !p.job &&
           p.completedAt != null &&
           Date.now() - p.completedAt >= day &&
-          !counts.has(p.name) &&
           (p.managed || current(p.name)?.cwd === p.cwd)
         )
           start(p, 'archive');

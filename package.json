@@ -4,6 +4,7 @@
   "files": [
     "dist/*.js",
     "dist/api.d.ts",
+    "dist/client.d.ts",
     "dist/drivers/*.js",
     "sql/schema.sql"
   ],
