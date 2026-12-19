@@ -19,7 +19,6 @@ export function database(url: string) {
   return {
     async check() {
       await sql`select ${fields}, token_hash from devices limit 0`;
-      await sql`select device_id, name, details from projects limit 0`;
     },
     async authenticate(hash: string) {
       const [row] = await sql<
@@ -44,23 +43,6 @@ export function database(url: string) {
             : sql`token_hash=null, revoked_at=coalesce(revoked_at,now())`;
       const [row] = await sql`update devices set ${set} where id=${id} returning ${fields}`;
       return row;
-    },
-    async projects(scope: string | null) {
-      return sql`select device_id as device, name as project, details from projects
-        where (${scope}::text is null or device_id=${scope}) order by device_id, name`;
-    },
-    async publish(device: string, projects: Map<string, object>) {
-      // Commit one complete snapshot. Connector registrations are already deduplicated.
-      const snapshot = JSON.stringify(Object.fromEntries(projects));
-      await sql.begin(async (tx) => {
-        await tx`update devices set last_seen_at=now() where id=${device}`;
-        await tx`delete from projects where device_id=${device}
-          and not (${snapshot}::text::jsonb ? name)`;
-        await tx`insert into projects(device_id, name, details)
-          select ${device}, key, value from jsonb_each(${snapshot}::text::jsonb)
-          on conflict (device_id, name) do update set details=excluded.details
-          where projects.details is distinct from excluded.details`;
-      });
     },
     async seen(ids: string[]) {
       if (ids.length) await sql`update devices set last_seen_at=now() where id in ${sql(ids)}`;

@@ -1,5 +1,6 @@
 import { clientSettings } from './config.ts';
-import type { WebSocket } from 'ws';
+import { WebSocket } from 'ws';
+import { connect as connectSocket } from 'node:net';
 import { PassThrough } from 'node:stream';
 import { dial, validName, forward } from './transport.ts';
 
@@ -34,12 +35,24 @@ function firstMessage(socket: WebSocket): Promise<string> {
   });
 }
 
-function execSocket(target: string, command: string) {
+function execSocket(target: string, command: string, socketPath?: string) {
   const parts = target.split('/');
   if (parts.length !== 2 || !parts.every(validName) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
+  const path = '/v1/exec/' + target + '/' + command;
+  if (socketPath !== undefined) {
+    if (!socketPath) throw new Error('Expected a daemon socket path');
+    const socket = new WebSocket('ws://localhost' + path, {
+      createConnection: () => connectSocket({ path: socketPath }),
+      handshakeTimeout: 8000,
+      perMessageDeflate: false,
+      maxPayload: 16 << 20,
+    });
+    socket.on('error', (error) => console.error('Local Connector: ' + error.message));
+    return socket;
+  }
   loadClientConfig();
-  return dial('/v1/exec/' + target + '/' + command);
+  return dial(path);
 }
 
 function exitCode(data: Buffer) {
@@ -47,9 +60,9 @@ function exitCode(data: Buffer) {
   return /^\d{1,3}$/.test(code) && Number(code) <= 255 ? Number(code) : undefined;
 }
 
-export function openExec(target: string, command: string, args: string[], signal?: AbortSignal) {
+export function openExec(target: string, command: string, args: string[], signal?: AbortSignal, socketPath?: string) {
   signal?.throwIfAborted();
-  const socket = execSocket(target, command);
+  const socket = execSocket(target, command, socketPath);
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -90,10 +103,10 @@ export function openExec(target: string, command: string, args: string[], signal
   return { stdin, stdout, stderr, done, close };
 }
 
-export async function exec(target: string, command: string, args: string[], tty = false) {
+export async function exec(target: string, command: string, args: string[], tty = false, socketPath?: string) {
   if (tty && (!process.stdin.isTTY || !process.stdout.isTTY))
     throw new Error('-it requires a terminal for both stdin and stdout');
-  const socket = execSocket(target, command);
+  const socket = execSocket(target, command, socketPath);
   const wasRaw = process.stdin.isRaw;
   const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
   function resize() {

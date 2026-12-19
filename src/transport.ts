@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import WebSocket from 'ws';
+import WebSocket, { type RawData } from 'ws';
 
 export const validName = (value: unknown): value is string =>
   typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) && value !== '.' && value !== '..';
@@ -7,7 +7,9 @@ export const validName = (value: unknown): value is string =>
 export const validToken = (value: unknown): value is string =>
   typeof value === 'string' && /^[!-~]+$/.test(value);
 
-export function fileReader(project: string, commands: string[]) {
+export type FileReader = 'cocell-read' | 'cocell-admin-read';
+
+export function fileReader(project: string, commands: string[]): FileReader | undefined {
   if (project === 'admin' && commands.includes('cocell-admin-read')) return 'cocell-admin-read';
   if (commands.includes('cocell-read')) return 'cocell-read';
 }
@@ -19,8 +21,8 @@ export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_
   return value;
 }
 
-export function connectionOptions(path: string) {
-  const url = new URL(path, process.env.COCELL_URL ?? 'ws://127.0.0.1:7310');
+export function connectionUrl(path: string, server = process.env.COCELL_URL ?? 'ws://127.0.0.1:7310') {
+  const url = new URL(path, server);
   if (url.protocol === 'https:') url.protocol = 'wss:';
   if (url.protocol === 'http:') url.protocol = 'ws:';
   if (url.username || url.password) throw new Error('Credentials in server URL are not allowed');
@@ -30,7 +32,15 @@ export function connectionOptions(path: string) {
   ) {
     throw new Error('Use wss:// for remote connections');
   }
-  const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
+  return url;
+}
+
+export type RemoteConnection = { url: string; credential: string; cert?: string; key?: string };
+
+export function connectionOptions(path: string, connection?: RemoteConnection) {
+  const url = connectionUrl(path, connection?.url);
+  const cert = connection ? connection.cert : process.env.COCELL_CLIENT_CERT;
+  const key = connection ? connection.key : process.env.COCELL_CLIENT_KEY;
   if ((cert || key) && (!cert || !key || url.protocol !== 'wss:'))
     throw new Error('Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY with a wss:// URL');
   return { url, tls: cert && key ? { cert: readFileSync(cert), key: readFileSync(key) } : {} };
@@ -41,8 +51,9 @@ export function dial(
   credential = token(
     process.env.COCELL_DEVICE_TOKEN !== undefined ? 'COCELL_DEVICE_TOKEN' : 'COCELL_WEB_TOKEN',
   ),
+  connection?: RemoteConnection,
 ) {
-  const { url, tls } = connectionOptions(path);
+  const { url, tls } = connectionOptions(path, connection);
   const socket = new WebSocket(url, {
     ...tls,
     headers: { Authorization: 'Bearer ' + credential },
@@ -61,6 +72,18 @@ export function dial(
     .on('ping', reset)
     .on('close', () => clearTimeout(deadline));
   return socket;
+}
+
+export function relay(source: WebSocket, destination: WebSocket) {
+  function forward(data: RawData, binary: boolean) {
+    source.pause();
+    destination.send(data, { binary }, (error) => {
+      if (error) source.terminate();
+      else source.resume();
+    });
+  }
+  source.on('message', forward);
+  return () => { source.off('message', forward); };
 }
 
 // stdin is raw binary. Output frames start with the file descriptor.

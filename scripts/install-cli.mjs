@@ -14,11 +14,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const bin = join(homedir(), '.local', 'bin');
-const target = join(bin, 'cocell');
 const root = join(homedir(), '.local', 'share', 'cocell', 'client');
-const previous = lstatSync(target, { throwIfNoEntry: false });
-if (previous && (!previous.isSymbolicLink() || !readlinkSync(target).startsWith(root + '/')))
-  throw new Error('Move the existing ' + target + ' aside before installing');
+const programs = [['cocell', 'cli.js'], ['cocelld', 'cocelld.js']];
+for (const [name] of programs) {
+  const target = join(bin, name);
+  const previous = lstatSync(target, { throwIfNoEntry: false });
+  if (previous && (!previous.isSymbolicLink() || !readlinkSync(target).startsWith(root + '/')))
+    throw new Error('Move the existing ' + target + ' aside before installing');
+}
 mkdirSync(bin, { recursive: true });
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const release = mkdtempSync(join(root, 'cli-'));
@@ -36,10 +39,13 @@ for (const part of ['package.json', 'LICENSE', 'lib', binaries]) {
   cpSync(join(native, part), join(release, native, part), { recursive: true });
 }
 cpSync('package.json', join(release, 'package.json'));
-const entry = join(release, 'dist', 'cli.js');
-const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);
-writeFileSync(entry, code);
-const link = join(bin, '.cocell-' + process.pid);
-symlinkSync(entry, link);
-renameSync(link, target);
-console.log('Installed ' + target);
+for (const [name, script] of programs) {
+  const entry = join(release, 'dist', script);
+  const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);
+  writeFileSync(entry, code);
+  const link = join(bin, '.' + name + '-' + process.pid);
+  const target = join(bin, name);
+  symlinkSync(entry, link);
+  renameSync(link, target);
+  console.log('Installed ' + target);
+}

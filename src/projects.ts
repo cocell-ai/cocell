@@ -12,24 +12,11 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { validName } from './transport.ts';
-import { readPrivate } from './config.ts';
 import { DriverError, type Driver, type Project } from './drivers/driver.ts';
-import { identity, recover, release, snapshot, type Snapshot } from './drivers/archive.ts';
-
-type Job = 'create' | 'archive' | 'restore';
-export type ProjectState = {
-  name: string;
-  cwd: string;
-  commands: [string, string][];
-  // No ownership is inferred from paths, names, or existing Box registrations.
-  managed: boolean;
-  identity?: string;
-  completedAt?: number;
-  archived?: boolean;
-  job?: Job;
-  failed?: boolean;
-  snapshot?: Snapshot;
-};
+import { identity, recover, release, snapshot } from './drivers/archive.ts';
+import { openProjectState, type Job, type ProjectState } from './project-state.ts';
+import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
+export type { ProjectState } from './project-state.ts';
 
 interface ProjectStorage {
   create(project: ProjectState, persist: () => void): Promise<void>;
@@ -42,7 +29,6 @@ interface ProjectStorage {
 
 export type ProjectStorageFactory = (root: string, write: typeof save) => ProjectStorage;
 
-const control = 'cocell-projects';
 const day = 86400000;
 const busy = () => new DriverError('Project busy or unavailable');
 function save(file: string, value: unknown) {
@@ -62,13 +48,13 @@ function hasDriverState(project: ProjectState) {
   return ('box' in project && !!project.box) || ('candidate' in project && !!project.candidate);
 }
 
-export function lifecycle(
+export async function lifecycle(
   device: string,
   base: Driver,
   dir: string,
   fixed?: string,
   createStorage?: ProjectStorageFactory,
-): Driver {
+): Promise<Driver & { close(): void }> {
   if (!isAbsolute(dir))
     throw Error('COCELL_PROJECT_DIR must be absolute and private to this device');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -84,30 +70,42 @@ export function lifecycle(
   const archiveKey = identity(archives);
   if (archives === data || archives.startsWith(data + '/') || statSync(archives).mode & 0o077)
     throw Error('Use a separate, private archive directory (0700)');
-  const file = join(root, 'projects.json');
-  const contents = readPrivate(file);
-  const state = contents === undefined ? { device, projects: [] } : JSON.parse(contents);
-  if (state.archives && state.archives !== archives) throw Error('Archive location changed');
-  if (state.device !== device) throw Error('Lifecycle directory belongs to another device');
-  const records = new Map<string, ProjectState>();
-  for (const p of state.projects as ProjectState[]) {
-    if (!validName(p.name) || records.has(p.name) || (p.managed && p.cwd !== join(data, p.name)))
+  const state = await openProjectState(root, device, archives, (value) => {
+    const p = value as ProjectState;
+    if (
+      !p ||
+      !validName(p.name) ||
+      typeof p.managed !== 'boolean' ||
+      typeof p.cwd !== 'string' ||
+      !isAbsolute(p.cwd) ||
+      (p.managed && p.cwd !== join(data, p.name)) ||
+      !Array.isArray(p.commands) ||
+      !p.commands.every((entry) => Array.isArray(entry) && entry.length === 2 &&
+        validName(entry[0]) && typeof entry[1] === 'string' && isAbsolute(entry[1])) ||
+      (p.job !== undefined && !['create', 'archive', 'restore'].includes(p.job))
+    )
       throw Error('Invalid project manifest');
     if (p.name === fixed) throw Error('Fixed project conflicts with lifecycle storage');
     if (!createStorage && hasDriverState(p))
       throw Error('Lifecycle directory requires its original project driver');
-    if (p.job) p.failed = true; // Do not repeat an interrupted destructive operation.
-    records.set(p.name, p);
+    return p;
+  });
+  const { records } = state;
+  let storage: ProjectStorage | undefined;
+  try {
+    storage = createStorage?.(root, save);
+  } catch (error) {
+    state.close();
+    throw error;
   }
-  const storage = createStorage?.(root, save);
-  const persist = () => save(file, { device, archives, projects: [...records.values()] });
   const counts = new Map<string, number>();
   let running = false;
+  let closing = false;
   let registered: Project[] = [];
   const current = (name: string) => registered.find((p) => p.name === name);
   const template = process.env.COCELL_PROJECT_TEMPLATE;
 
-  function view(p: ProjectState): Project {
+  function view(p: ProjectState): Project & { lifecycle: ProjectLifecycle } {
     const status = p.failed
       ? 'failed'
       : p.job
@@ -131,6 +129,7 @@ export function lifecycle(
   }
 
   async function perform(p: ProjectState, job: Job) {
+    const persist = () => state.save(p);
     if (!p.managed) {
       if (job === 'archive') p.archived = true;
       else {
@@ -163,10 +162,10 @@ export function lifecycle(
   }
 
   function start(p: ProjectState, job: Job) {
-    if (running || p.job || (job !== 'archive' && counts.has(p.name))) throw busy();
+    if (closing || running || p.job || (job !== 'archive' && counts.has(p.name))) throw busy();
     p.job = job;
     try {
-      persist();
+      state.save(p);
     } catch (error) {
       delete p.job;
       throw error;
@@ -179,25 +178,28 @@ export function lifecycle(
       })
       .catch(() => {
         p.failed = true;
-        console.error('Project operation failed; inspect manifest:', device, p.name, job);
+        console.error('Project operation failed; inspect lifecycle state:', device, p.name, job);
       })
       .finally(() => {
-        persist();
-        running = false;
+        try {
+          state.save(p);
+        } catch {
+          // Keep blocking operations if the last durable state still holds the job.
+          p.job = job;
+          p.failed = true;
+          console.error('Could not save project operation result:', device, p.name, job);
+        } finally {
+          running = false;
+          if (closing) state.close();
+        }
       });
   }
 
-  function change(action: string, name: string) {
-    if (
-      !validName(name) ||
-      name === control ||
-      name === fixed ||
-      running ||
-      !['complete', 'create', 'archive', 'restore'].includes(action)
-    )
-      throw busy();
+  function change({ action, project: name }: ProjectOperation): ProjectLifecycle {
+    if (name === fixed || closing || running) throw busy();
     const existing = current(name);
     let p = records.get(name);
+    let job: Job | undefined;
     if (action === 'create') {
       const source = current(template ?? '');
       if (
@@ -215,14 +217,12 @@ export function lifecycle(
         commands: source ? [...source.commands] : [['pwd', '/bin/pwd']],
         managed: true,
       };
-      records.set(name, p);
-      start(p, 'create');
+      job = 'create';
     } else {
       if (p && !p.managed && existing && existing.cwd !== p.cwd) p = undefined;
-      if (!p && existing) {
+      if (p) p = { ...p };
+      else if (existing)
         p = { name, cwd: existing.cwd, commands: [...existing.commands], managed: false };
-        records.set(name, p);
-      }
       if (!p || (!p.managed && existing?.cwd !== p.cwd)) throw busy();
       // A failed local snapshot can be cancelled only while the original directory is intact.
       if (
@@ -237,25 +237,35 @@ export function lifecycle(
       }
       if (p.job) throw busy();
       if (action === 'complete' && !p.archived) p.completedAt ??= Date.now();
-      else if (action === 'archive' && !p.archived && p.completedAt != null) start(p, 'archive');
+      else if (action === 'archive' && !p.archived && p.completedAt != null) job = 'archive';
       else if (action === 'restore') {
         if (p.archived) {
           if (p.managed && existsSync(p.cwd))
             throw new DriverError('Restore target already exists');
-          start(p, 'restore');
+          job = 'restore';
         } else delete p.completedAt;
       } else throw busy();
-      persist();
     }
+    if (job) start(p, job);
+    else state.save(p);
+    records.set(name, p);
     return view(p).lifecycle;
   }
 
   return {
     supportsPty: base.supportsPty,
+    localFiles: base.localFiles,
+    preview: base.preview,
+    changeProject: change,
+    close() {
+      if (closing) return;
+      closing = true;
+      if (!running) state.close();
+    },
     async list() {
       registered = await base.list();
+      if (closing) throw busy();
       if (
-        current(control) ||
         registered.some(
           (p) =>
             [root, archives].some(
@@ -288,21 +298,10 @@ export function lifecycle(
         if (p.managed) items.push(view(p));
       }
       storage?.publish(items);
-      items.push({
-        name: control,
-        cwd: root,
-        commands: new Map([['project', 'internal']]),
-        internal: true,
-      });
       return items;
     },
     async exec(project, path, args, io) {
-      if (project.name === control) {
-        if (args.length !== 2 || io.tty) throw busy();
-        const result = change(args[0], args[1]);
-        await io.output(1, Buffer.from(JSON.stringify(result) + '\n'));
-        return 0;
-      }
+      if (closing) throw busy();
       const p = records.get(project.name);
       if (p?.managed) {
         if (p.job || p.archived || p.cwd !== project.cwd || identity(p.cwd) !== p.identity)

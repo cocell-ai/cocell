@@ -1,10 +1,14 @@
 import { lifecycle, type ProjectStorageFactory } from './projects.ts';
+import { hostFileFrame, readConnectorRequest, readPreviewFrame } from './connector-request.ts';
+import { saveLocalDevice } from './config.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
-import { dial, fileReader, token, validName } from './transport.ts';
+import { dial, fileReader, token, validName, type RemoteConnection } from './transport.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { proxyPreview } from './preview-stream.ts';
+import { performProjectOperation } from './project-operation.ts';
 
 function terminalSize(value: unknown): TerminalSize {
   const { cols, rows } = value as TerminalSize;
@@ -13,7 +17,7 @@ function terminalSize(value: unknown): TerminalSize {
   return { cols, rows };
 }
 
-async function launch(
+export async function launchExec(
   socket: WebSocket,
   driver: Driver,
   project: Project,
@@ -127,19 +131,29 @@ export async function connect(file: string, mode = 'host') {
     const { cellbox } = await import('./drivers/cellbox.ts');
     return runConnector(device, credential, cellbox(device, file, load));
   }
-  return runConnector(device, credential, host(load));
+  if (config.previewPorts !== undefined && typeof config.previewPorts !== 'boolean')
+    throw Error('Expected previewPorts to be a boolean');
+  return runConnector(device, credential, host(load, config.previewPorts), {
+    onRegistrationSent: (origin) => saveLocalDevice(device, origin),
+  });
 }
 
-export function runConnector(
+export async function runConnector(
   device: string,
   credential: string,
   driver: Driver & { projectStorage?: ProjectStorageFactory },
-  interval = 1000,
+  {
+    interval = 1000,
+    onRegistrationSent,
+    connection: remote,
+  }: { interval?: number; onRegistrationSent?: (origin: string) => void; connection?: RemoteConnection } = {},
 ) {
-  const dir = process.env.COCELL_PROJECT_DIR;
+  // The daemon owns the driver and its lifecycle store when it embeds a connection.
+  const dir = remote ? undefined : process.env.COCELL_PROJECT_DIR;
   const localFiles = driver.localFiles;
+  const preview = driver.preview;
   // Optional operator-supplied Host registration, independent of project templates.
-  const spec = process.env.COCELL_FIXED_PROJECT;
+  const spec = remote ? undefined : process.env.COCELL_FIXED_PROJECT;
   const project = spec ? hostProjects([JSON.parse(spec)])[0] : undefined;
   if (project) {
     project.localFiles = true;
@@ -156,17 +170,18 @@ export function runConnector(
       },
     };
   }
-  if (dir) driver = lifecycle(device, driver, dir, project?.name, driver.projectStorage);
+  const managed = dir ? await lifecycle(device, driver, dir, project?.name, driver.projectStorage) : undefined;
+  if (managed) driver = managed;
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
   let delay = 500;
   function registeredReader(item: Project) {
-    if (!item.internal && (localFiles || item.localFiles))
+    if (localFiles || item.localFiles)
       return fileReader(item.name, [...item.commands.keys()]);
   }
   function register() {
-    const connection = dial('/register/' + device, credential);
+    const connection = dial('/register/' + device, credential, remote);
     control = connection;
     let projects = new Map<string, Project>();
     let refresh: NodeJS.Timeout;
@@ -177,16 +192,28 @@ export function runConnector(
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
         const registration = JSON.stringify(
-          items.map((item) => ({
-            name: item.name,
-            cwd: item.cwd,
-            commands: [...item.commands.keys()],
-            lifecycle: item.lifecycle,
-            internal: item.internal,
-            capabilities: registeredReader(item) ? { files: true } : undefined,
-          })),
+          items.map((item) => {
+            const files = (registeredReader(item) || preview?.file?.(item, '', false)) ? true : undefined;
+            const ports = preview?.ports(item);
+            return {
+              name: item.name,
+              cwd: item.cwd,
+              commands: [...item.commands.keys()],
+              lifecycle: item.lifecycle,
+              capabilities: files || ports ? { files, ports } : undefined,
+            };
+          }),
         );
-        if (last !== registration) connection.send(registration);
+        if (last !== registration)
+          connection.send(registration, (error) => {
+            if (error || !onRegistrationSent || connection.readyState !== WebSocket.OPEN) return;
+            try {
+              onRegistrationSent(new URL(connection.url).origin);
+              onRegistrationSent = undefined;
+            } catch {
+              console.error('Could not save the local Host Connector identity');
+            }
+          });
         last = registration;
       } catch (error) {
         if (connection.readyState !== WebSocket.OPEN) return;
@@ -202,7 +229,7 @@ export function runConnector(
     control.once('unexpected-response', (_, response) => {
       if (response.statusCode === 401 || response.statusCode === 403) {
         console.error('Connector authentication rejected');
-        process.exitCode = 1;
+        if (!remote) process.exitCode = 1;
         stopping = true;
       }
       response.destroy();
@@ -212,47 +239,61 @@ export function runConnector(
       void publish();
       delay = 500;
     });
-    control.on('message', (raw) => {
-      let request;
-      try {
-        request = JSON.parse(raw.toString());
-      } catch {
-        return control.terminate();
-      }
-      const project = projects.get(request?.project);
-      const command =
-        project?.commands.get(request?.name) ??
-        (project && !project.internal && validName(request?.name) ? request.name : undefined);
-      if (!validName(request?.ticket)) return control.terminate();
-      const socket = dial('/attach/' + device + '/' + request.ticket, credential);
+    control.on('message', (raw, binary) => {
+      const request = !binary && readConnectorRequest(raw.toString());
+      if (!request) return connection.terminate();
+      const socket = dial('/attach/' + device + '/' + request.ticket, credential, remote);
       sessions.add(socket);
       socket.once('close', () => sessions.delete(socket));
-      socket.once('message', (data) => {
-        if (request.file === true) {
-          const current = projects.get(request.project);
-          const status = current?.lifecycle?.status;
-          const reader = current && registeredReader(current);
-          if (
-            !current ||
-            current.cwd !== request.cwd ||
-            !reader ||
-            request.name !== reader ||
-            (status && status !== 'active' && status !== 'completed')
-          )
-            return socket.close(1008, 'Project unavailable');
-          return void launch(socket, driver, current, current.commands.get(reader)!, data.toString());
+      socket.once('message', (data, binary) => {
+        if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
+        if (binary) return socket.close(1008, 'Invalid request payload');
+        const text = data.toString();
+        if (request.kind === 'projectOperation') {
+          if (text !== 'ready') return socket.close(1008, 'Invalid project request');
+          return socket.send(JSON.stringify(performProjectOperation(driver, { project: request.project, action: request.action })));
         }
-        if (!project || !command) return socket.close(1008, 'Project unavailable');
-        void launch(socket, driver, project, command, data.toString());
+        if (request.kind === 'exec') {
+          const project = projects.get(request.project);
+          if (!project) return socket.close(1008, 'Project unavailable');
+          const command = project.commands.get(request.command) ?? request.command;
+          return void launchExec(socket, driver, project, command, text);
+        }
+        const current = projects.get(request.project);
+        const status = current?.lifecycle?.status;
+        if (!current || current.cwd !== request.cwd || (status && status !== 'active' && status !== 'completed'))
+          return socket.close(1008, 'Project unavailable');
+        if (request.kind === 'hostFile') {
+          if (registeredReader(current) !== request.reader)
+            return socket.close(1008, 'Project unavailable');
+          if (text !== hostFileFrame(request)) return socket.close(1008, 'Invalid file request');
+          return void launchExec(socket, driver, current, current.commands.get(request.reader)!, text);
+        }
+        const input = readPreviewFrame(text, request);
+        if (!input) return socket.close(1008, 'Invalid preview request');
+        try {
+          const target = request.kind === 'service'
+            ? preview?.service(current, request.port, request.path)
+            : preview?.file?.(current, request.path, request.download);
+          if (!target) {
+            socket.send(JSON.stringify({ status: 403, headers: {} }));
+            socket.send('eof');
+            return;
+          }
+          return proxyPreview(socket, input, target);
+        } catch {
+          return socket.close(1011, 'Project preview unavailable');
+        }
       });
     });
     control.on('close', (code, reason) => {
       clearTimeout(refresh);
       for (const socket of sessions) socket.terminate();
-      if (stopping) return;
+      if (stopping) return managed?.close();
       if (code === 1008) {
         console.error(reason.toString());
-        process.exitCode = 1;
+        if (!remote) process.exitCode = 1;
+        managed?.close();
         return;
       }
       console.error('Disconnected, retrying in', delay, 'ms');
@@ -260,12 +301,21 @@ export function runConnector(
       delay = Math.min(delay * 2, 15000);
     });
   }
-  register();
+  try {
+    register();
+  } catch (error) {
+    managed?.close();
+    throw error;
+  }
   function shutdown() {
     stopping = true;
     clearTimeout(retry);
+    managed?.close();
     control.terminate();
   }
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  if (!remote) {
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+  }
+  return shutdown;
 }

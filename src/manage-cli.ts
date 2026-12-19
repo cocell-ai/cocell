@@ -1,17 +1,23 @@
 import {
   readFileSync,
   writeFileSync,
-  mkdirSync,
-  renameSync,
   unlinkSync,
   openSync,
   closeSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
-import { randomUUID } from 'node:crypto';
-import { api } from './api.ts';
-import { configDir } from './config.ts';
+import {
+  changeProject,
+  daemonApi,
+  inspectProject,
+  listDevices,
+  listProjectFiles,
+  listProjects,
+  openProjectFile,
+  type DeviceRecord,
+} from './api.ts';
 import { validName, validToken } from './transport.ts';
 
 async function readToken() {
@@ -44,7 +50,7 @@ async function readToken() {
   }
 }
 
-async function login(args: string[]) {
+async function login(args: string[], socketPath: string) {
   const { values, positionals } = parseArgs({
     args,
     options: { server: { type: 'string' }, token: { type: 'string' } },
@@ -59,34 +65,13 @@ async function login(args: string[]) {
     throw Error('Expected a server origin');
   const secret = await readToken();
   if (!validToken(secret)) throw Error('Invalid token');
-  process.env.COCELL_URL = url.origin;
-  process.env.COCELL_DEVICE_TOKEN = secret;
-  const actor = await api('me');
-  if (actor.kind !== 'web' && (actor.kind !== 'device' || !validName(actor.id)))
-    throw Error('Invalid login response');
-  const key = actor.kind === 'web' ? 'COCELL_WEB_TOKEN' : 'COCELL_DEVICE_TOKEN';
-  const valuesToSave: Record<string, string> = { COCELL_URL: url.origin, [key]: secret };
-  if (actor.kind === 'device') valuesToSave.COCELL_DEVICE_ID = actor.id;
-  for (const name of ['COCELL_CLIENT_CERT', 'COCELL_CLIENT_KEY']) {
-    const path = process.env[name];
-    if (path) valuesToSave[name] = resolve(path);
-  }
-  const content =
-    Object.entries(valuesToSave)
-      .map(([name, value]) => {
-        if (/[\r\n']/.test(value)) throw Error('Unsupported quote or newline in login setting');
-        return name + "='" + value + "'";
-      })
-      .join('\n') + '\n';
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const file = join(configDir, 'client.env');
-  const temp = file + '.' + randomUUID();
-  writeFileSync(temp, content, { flag: 'wx', mode: 0o600, flush: true });
-  renameSync(temp, file);
-  return actor;
+  const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
+  return daemonApi(socketPath, 'local/login', 'POST', {
+    url: url.origin, credential: secret, cert: cert && resolve(cert), key: key && resolve(key),
+  });
 }
 
-async function device(args: string[]) {
+async function device(args: string[], socketPath: string) {
   const {
     values,
     positionals: [action, id, ...extra],
@@ -98,7 +83,7 @@ async function device(args: string[]) {
       out: { type: 'string' },
     },
   });
-  if (action === 'list' && id === undefined && !Object.keys(values).length) return api('devices');
+  if (action === 'list' && id === undefined && !Object.keys(values).length) return listDevices(socketPath);
   const issue = action === 'create' || action === 'rotate';
   if (
     !validName(id) ||
@@ -107,20 +92,26 @@ async function device(args: string[]) {
     (!['create', 'update'].includes(action) && values.role !== undefined)
   )
     throw Error('Invalid device arguments');
-  if (action === 'update') return api('devices/' + id, 'PATCH', { role: values.role });
-  if (action === 'revoke') return api('devices/' + id + '/token', 'DELETE');
+  const { role } = values;
+  if (role !== undefined && role !== 'normal' && role !== 'admin')
+    throw Error('Expected normal or admin');
+  if (action === 'update') {
+    if (role === undefined) throw Error('Expected normal or admin');
+    return daemonApi(socketPath, 'devices/' + id, 'PATCH', { role });
+  }
+  if (action === 'revoke') return daemonApi(socketPath, 'devices/' + id + '/token', 'DELETE');
   if (!issue) throw Error('Unknown device operation');
   const fd = values.out !== undefined ? openSync(values.out, 'wx', 0o600) : undefined;
   let issued = false;
   try {
-    const result =
-      action === 'create'
-        ? await api('devices', 'POST', { id, role: values.role })
-        : await api('devices/' + id + '/rotate', 'POST');
+    const result = action === 'create'
+      ? await daemonApi<DeviceRecord & { token: string }>(socketPath, 'devices', 'POST', { id, role })
+      : await daemonApi<DeviceRecord & { token: string }>(socketPath, 'devices/' + id + '/rotate', 'POST');
     issued = true;
     if (fd !== undefined) {
-      writeFileSync(fd, result.token + '\n');
-      delete result.token;
+      const { token, ...record } = result;
+      writeFileSync(fd, token + '\n');
+      return record;
     }
     return result;
   } finally {
@@ -131,23 +122,28 @@ async function device(args: string[]) {
   }
 }
 
-export async function manage(command: string, args: string[]) {
+export async function manage(command: string, args: string[], socketPath: string) {
   let result;
-  if (command === 'login') result = await login(args);
-  else if (command === 'device') result = await device(args);
-  else if (command === 'whoami' && !args.length) result = await api('me');
-  else if (command === 'list' && (!args.length || (args.length === 1 && args[0] === '--all'))) {
-    const items = await api('projects');
-    result = args.length ? items : items.filter((item: { online: boolean }) => item.online);
-  } else if (command === 'project') {
-    const [action, target] = args;
-    const parts = target?.split('/');
-    if (args.length !== 2 || parts.length !== 2 || !parts.every(validName))
-      throw Error('Expected DEVICE/PROJECT');
-    if (action === 'create')
-      result = await api('projects', 'POST', { device: parts[0], name: parts[1] });
-    else if (action === 'inspect') result = await api('projects/' + target);
-    else result = await api('projects/' + target + '/' + action, 'POST');
+  if (command === 'login') result = await login(args, socketPath);
+  else if (command === 'device') result = await device(args, socketPath);
+  else if (command === 'whoami' && !args.length) result = await daemonApi(socketPath, 'me');
+  else if (command === 'list' && !args.length) result = await listProjects(socketPath);
+  else if (command === 'file') {
+    const [action, target, path] = args;
+    if (action === 'list' && target && args.length <= 3)
+      result = await listProjectFiles(target, path, undefined, socketPath);
+    else if (action === 'download' && target && path && args.length === 3)
+      return pipeline(await openProjectFile(target, path, undefined, socketPath), process.stdout);
+    else throw Error('Use file list DEVICE/PROJECT [PATH] or file download DEVICE/PROJECT PATH');
+  }
+  else if (command === 'project') {
+    const [action, input] = args;
+    if (args.length !== 2) throw Error('Expected DEVICE/PROJECT');
+    const target = input;
+    if (action === 'inspect') result = await inspectProject(target, socketPath);
+    else if (action === 'create' || action === 'complete' || action === 'archive' || action === 'restore')
+      result = await changeProject(target, action, socketPath);
+    else throw Error('Invalid project action');
   } else throw Error('Invalid arguments');
   console.log(JSON.stringify(result));
 }

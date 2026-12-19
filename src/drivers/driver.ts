@@ -1,12 +1,13 @@
 import { isAbsolute } from 'node:path';
 import type { PassThrough } from 'node:stream';
 import { validName } from '../transport.ts';
+import type { PreviewTarget } from '../preview-stream.ts';
+import type { ProjectLifecycle, ProjectOperation } from '../project-operation.ts';
 
 export interface Project {
   name: string;
   cwd: string;
   commands: Map<string, string>;
-  internal?: boolean;
   localFiles?: true;
   lifecycle?: {
     managed: boolean;
@@ -31,8 +32,14 @@ export interface IO {
 export interface Driver {
   supportsPty?: boolean;
   localFiles?: true;
+  preview?: {
+    ports(project: Project): true | undefined;
+    service(project: Project, port: number, path: string): PreviewTarget | undefined;
+    file?(project: Project, path: string, download: boolean): PreviewTarget | undefined;
+  };
   list(): Promise<Project[]>;
   exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
+  changeProject?(operation: ProjectOperation): ProjectLifecycle;
 }
 
 export function commands(items: unknown) {
