@@ -1,15 +1,10 @@
-import { STATUS_CODES, validateHeaderName, validateHeaderValue, type IncomingMessage, type ServerResponse } from 'node:http';
+import { STATUS_CODES, validateHeaderName, validateHeaderValue, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { WebSocket } from 'ws';
 import { Problem } from './management.ts';
 import { previewHeaders, receiveBytes, sendBytes, validPort, validServicePath, type PreviewRequest } from './preview-stream.ts';
+import { attachment } from './project-files.ts';
 import { validName } from './transport.ts';
-
-export function attachment(path: string) {
-  return "attachment; filename*=UTF-8''" + encodeURIComponent(path.split('/').at(-1)!).replace(
-    /[!'()*]/g, (value) => '%' + value.charCodeAt(0).toString(16).toUpperCase(),
-  );
-}
 
 export function serviceRoute(url: string) {
   const match = /^\/v1\/projects\/([^/?]+)\/([^/?]+)\/services\/([^/?]+)(.*)$/.exec(url);
@@ -20,6 +15,22 @@ export function serviceRoute(url: string) {
   if (!validName(device) || !validName(project) || !/^\d{1,5}$/.test(rawPort) || !validPort(port) || !validServicePath(path))
     throw new Problem(400, 'Invalid project service route');
   return { device, project, port, path };
+}
+
+export type ServiceRoute = NonNullable<ReturnType<typeof serviceRoute>>;
+
+export function writePreviewHead(out: ServerResponse | Duplex, status: number, headers: IncomingHttpHeaders) {
+  if ('writeHead' in out) return out.writeHead(status, headers);
+  let response = 'HTTP/1.1 ' + status + ' ' + (STATUS_CODES[status] ?? '') + '\r\n';
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    validateHeaderName(name);
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      validateHeaderValue(name, entry);
+      response += name + ': ' + entry + '\r\n';
+    }
+  }
+  out.write(response + '\r\n');
 }
 
 export function forwardPreview(
@@ -57,21 +68,9 @@ export function forwardPreview(
         clean['content-type'] = 'application/octet-stream';
         clean['x-content-type-options'] = 'nosniff';
       }
-      if ('writeHead' in out) out.writeHead(status, clean);
-      else {
-        if (!upgrade) clean.connection = 'close';
-        let response = 'HTTP/1.1 ' + status + ' ' + (STATUS_CODES[status] ?? '') + '\r\n';
-        for (const [name, value] of Object.entries(clean)) {
-          if (value === undefined) continue;
-          validateHeaderName(name);
-          for (const entry of Array.isArray(value) ? value : [value]) {
-            validateHeaderValue(name, entry);
-            response += name + ': ' + entry + '\r\n';
-          }
-        }
-        out.write(response + '\r\n');
-        if (upgrade) stopSending = sendBytes(channel, out, head);
-      }
+      if (!('writeHead' in out) && !upgrade) clean.connection = 'close';
+      writePreviewHead(out, status, clean);
+      if (!('writeHead' in out) && upgrade) stopSending = sendBytes(channel, out, head);
       started = true;
       clearTimeout(deadline);
     } catch {
@@ -81,12 +80,14 @@ export function forwardPreview(
   channel.on('message', onData);
   channel.send(JSON.stringify(input));
   if (!input.upgrade) stopSending = sendBytes(channel, req);
-  return () => {
-    clearTimeout(deadline);
-    channel.off('message', onData);
-    receiver.stop();
-    stopSending?.();
-    if (!input.upgrade && !req.destroyed) req.resume();
-    return started;
+  return {
+    started: () => started,
+    stop() {
+      clearTimeout(deadline);
+      channel.off('message', onData);
+      receiver.stop();
+      stopSending?.();
+      if (!input.upgrade && !req.destroyed) req.resume();
+    },
   };
 }

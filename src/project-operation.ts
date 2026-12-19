@@ -12,12 +12,6 @@ export function isProjectAction(value: unknown): value is ProjectChange {
   return value === 'create' || value === 'complete' || value === 'archive' || value === 'restore';
 }
 
-export function parseProjectOperation(value: unknown): ProjectOperation | undefined {
-  if (!value || typeof value !== 'object' || !('project' in value) || !('action' in value)) return;
-  if (validName(value.project) && isProjectAction(value.action))
-    return { project: value.project, action: value.action };
-}
-
 export function performProjectOperation(driver: Driver, operation: ProjectOperation): ProjectResult {
   if (!driver.changeProject) return { ok: false, error: 'unavailable' };
   try {

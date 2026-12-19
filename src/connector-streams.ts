@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import { WebSocket } from 'ws';
+import type { ConnectorRequest } from './connector-request.ts';
 
 type EndReason = 'timeout' | 'callerClosed' | 'connectorClosed' | 'channelClosed';
 type Options = {
@@ -17,7 +18,7 @@ export function connectorStreams() {
   const waiting = new Map<string, Pending>();
   const openByConnector = new WeakMap<WebSocket, Set<() => void>>();
 
-  function open(connector: WebSocket, request: Record<string, unknown>, options: Options) {
+  function open(connector: WebSocket, request: ConnectorRequest, options: Options) {
     const ticket = randomUUID();
     const message = JSON.stringify({ ...request, ticket });
     const requests = openByConnector.get(connector) ?? new Set<() => void>();

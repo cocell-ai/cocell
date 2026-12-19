@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Change, Identity, Store } from './store.ts';
 import { validName, validToken } from './transport.ts';
 import { isProjectAction, type ProjectOperation, type ProjectResult } from './project-operation.ts';
+import { validProjectFilePath } from './project-files.ts';
 
 export class Problem extends Error {
   status: number;
@@ -100,10 +101,7 @@ export async function manageProjects(
     if (
       [...query.keys()].some((key) => key !== 'path') ||
       paths.length > 1 ||
-      (download && !path) ||
-      path.length > 4096 ||
-      /[\\\x00-\x1f\x7f]/.test(path) ||
-      (path && path.split('/').some((part) => !part || part === '.' || part === '..'))
+      !validProjectFilePath(path, download)
     )
       throw new Problem(400, 'Expected a relative project path');
     return ops.file(id, name, { path, download }, res);

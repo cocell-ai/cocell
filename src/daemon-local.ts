@@ -5,10 +5,12 @@ import type { WebSocket } from 'ws';
 import type { ClientIdentity, DeviceInfo, ProjectInfo } from './api.ts';
 import { configDir } from './config.ts';
 import { launchExec } from './connector.ts';
+import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import { managedProjects, registerProject, unregisterProject } from './device.ts';
 import type { Project } from './drivers/driver.ts';
 import { host } from './drivers/host.ts';
 import { Problem, projectOperationValue, type ProjectFile } from './management.ts';
+import type { ServiceRoute } from './preview-http.ts';
 import { fileDownloadHeaders, projectFileLimit, projectFileStderrLimit, projectFileTimeout, type ProjectFileOutput } from './project-files.ts';
 import { performProjectOperation, type ProjectOperation } from './project-operation.ts';
 import { lifecycle } from './projects.ts';
@@ -20,34 +22,44 @@ export async function daemonLocal(device: string, previewPorts?: boolean) {
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;
-  const reads = new Set<{ project: Project; reader: string; cancel(reason: Problem): void }>();
+  const streams = new Set<{ project: Project; permits(project: Project): boolean; cancel(reason: Problem): void }>();
 
   function readerPath(project: Project) {
     const name = fileReader(project.name, [...project.commands.keys()]);
     return name && project.commands.get(name);
   }
 
-  function availableReader(project: Project) {
+  function previewAvailable(project: Project) {
     const status = project.lifecycle?.status;
-    if (!status || status === 'active' || status === 'completed') return readerPath(project);
+    return !status || status === 'active' || status === 'completed';
+  }
+
+  function availableReader(project: Project) {
+    if (previewAvailable(project)) return readerPath(project);
+  }
+
+  function permitsService(project: Project) {
+    return previewAvailable(project) && driver.preview?.ports(project) === true;
   }
 
   function projects() {
     return (refresh ??= driver.list().then((items) => {
-      for (const read of reads) {
-        const current = items.find((item) => item.name === read.project.name);
-        if (!current || current.cwd !== read.project.cwd || availableReader(current) !== read.reader)
-          read.cancel(new Problem(409, 'Project unavailable'));
+      for (const stream of streams) {
+        const current = items.find((item) => item.name === stream.project.name);
+        if (!current || current.cwd !== stream.project.cwd || !stream.permits(current))
+          stream.cancel(new Problem(409, 'Project unavailable'));
       }
       return items;
     }).finally(() => { refresh = undefined; }));
   }
 
   function describe(project: Project): ProjectInfo {
+    const files = readerPath(project) ? true : undefined;
+    const ports = driver.preview?.ports(project);
     return {
       device: 'local', project: project.name, cwd: project.cwd, commands: [...project.commands.keys()],
       lifecycle: project.lifecycle, online: true,
-      ...(readerPath(project) && { capabilities: { files: true } }),
+      ...(files || ports ? { capabilities: { files, ports } } : {}),
     };
   }
 
@@ -70,8 +82,8 @@ export async function daemonLocal(device: string, previewPorts?: boolean) {
       abort();
     }
 
-    const read = { project, reader, cancel };
-    reads.add(read);
+    const read = { project, permits: (current: Project) => availableReader(current) === reader, cancel };
+    streams.add(read);
     signal.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => cancel(new Problem(504, 'File read timed out')), projectFileTimeout);
     const stdin = new PassThrough();
@@ -123,10 +135,24 @@ export async function daemonLocal(device: string, previewPorts?: boolean) {
       if (running) abort();
       throw failure ?? (error instanceof Problem ? error : new Problem(502, 'File read failed'));
     } finally {
-      reads.delete(read);
+      streams.delete(read);
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
       stdin.destroy();
+    }
+  }
+
+  async function service(route: ServiceRoute, exchange: PreviewExchange) {
+    const project = await find(route.project);
+    const target = permitsService(project) && driver.preview?.service(project, route.port, route.path);
+    if (!target) throw new Problem(409, 'Project port unavailable');
+    const controller = new AbortController();
+    const stream = { project, permits: permitsService, cancel: (reason: Problem) => controller.abort(reason) };
+    streams.add(stream);
+    try {
+      await proxyDaemonService({ ...exchange, signal: AbortSignal.any([exchange.signal, controller.signal]) }, target);
+    } finally {
+      streams.delete(stream);
     }
   }
 
@@ -159,6 +185,7 @@ export async function daemonLocal(device: string, previewPorts?: boolean) {
       if (!signal.aborted) return projectOperationValue(performProjectOperation(driver, operation));
     },
     file,
+    service,
     async prepareExec(_device: string, name: string, command: string) {
       const project = await find(name);
       return (socket: WebSocket) => {

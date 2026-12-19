@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { hostFileFrame, type PreviewOpen } from './connector-request.ts';
 import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, projectOperationValue, reply, scope, type ProjectFile } from './management.ts';
@@ -238,45 +239,47 @@ export function listen(store: Store, web: string, port: number) {
     }
     if (!permits(project)) throw new Problem(409, 'Project port unavailable');
     if (head && req.headers.upgrade?.toLowerCase() !== 'websocket') throw new Problem(400, 'Expected WebSocket upgrade');
-    return openHttpPreview(device, name, {
+    return openHttpPreview(device, {
       project, actor, permits, req, out, head,
-      operation: { preview: 'service', port },
+      operation: { kind: 'service', project: name, cwd: project.cwd, port, path },
       input: { method: req.method!, path, headers: previewHeaders(req.headers, !!head), upgrade: head ? true : undefined },
     });
   }
 
   function openHttpPreview(
     device: Device,
-    name: string,
     { project, actor, permits, req, out, operation, input, head, download }: {
       project: Project;
       actor: Identity;
       permits(project: Project): boolean;
       req: IncomingMessage;
       out: ServerResponse | Duplex;
-      operation: { preview: 'service'; port: number } | { preview: 'file'; download: boolean };
+      operation: PreviewOpen;
       input: PreviewRequest;
       head?: Buffer;
       download?: string;
     },
   ) {
     if (out.destroyed) return Promise.resolve();
-    if (!('writeHead' in out)) out.pause();
     return new Promise<void>((resolve, reject) => {
-      const read = { device, actor: actor.id, project: name, cwd: project.cwd, permits, cancel: finish };
-      let stop: (() => boolean) | undefined;
+      const read = { device, actor: actor.id, project: operation.project, cwd: project.cwd, permits, cancel: finish };
+      let proxy: ReturnType<typeof forwardPreview> | undefined;
+      function handshakeEnded() {
+        if (!proxy?.started()) out.destroy();
+      }
       function finish(error?: Problem) {
         if (!projectStreams.delete(read)) return;
-        const started = stop?.();
+        out.off('end', handshakeEnded);
+        proxy?.stop();
         close();
         if (!error || out.destroyed) resolve();
-        else if (started) {
+        else if (proxy?.started()) {
           out.destroy();
           resolve();
         } else reject(error);
       }
       projectStreams.add(read);
-      const close = streams.open(device.socket, { project: name, cwd: project.cwd, ...operation }, {
+      const close = streams.open(device.socket, operation, {
         caller: out,
         timeout: 10000,
         attachOnly: true,
@@ -284,9 +287,15 @@ export function listen(store: Store, web: string, port: number) {
           finish(new Problem(reason === 'timeout' ? 504 : 502, 'Project service connection closed'));
         },
         attach(channel) {
-          stop = forwardPreview(channel, req, out, input, finish, head, download);
+          proxy = forwardPreview(channel, req, out, input, finish, head, download);
         },
       });
+      if (!('writeHead' in out)) {
+        out.pause();
+        out.once('end', handshakeEnded);
+        // Keep the request bytes buffered while watching for a client that leaves before 101.
+        out.read(0);
+      }
     });
   }
 
@@ -307,9 +316,9 @@ export function listen(store: Store, web: string, port: number) {
       const permits = (p: Project) => previewAvailable(p) && p.capabilities?.files === true && !availableReader(name, p);
       if (!permits(project)) throw new Problem(409, 'Project file access unavailable');
       const headers = fileRequestHeaders(req.headers);
-      return openHttpPreview(device, name, {
+      return openHttpPreview(device, {
         project, actor, permits, req, out: res,
-        operation: { preview: 'file', download: file.download },
+        operation: { kind: 'driverFile', project: name, cwd: project.cwd, ...file },
         input: { method: 'GET', path: file.path, headers },
         download: file.download ? file.path : undefined,
       });
@@ -338,7 +347,7 @@ export function listen(store: Store, web: string, port: number) {
         else resolve();
       }
       projectStreams.add(read);
-      const request = { project: name, name: reader, file: true, cwd: project.cwd };
+      const request = { kind: 'hostFile' as const, project: name, cwd: project.cwd, reader, ...file };
       const close = streams.open(device.socket, request, {
         caller: res,
         timeout: projectFileTimeout,
@@ -395,7 +404,7 @@ export function listen(store: Store, web: string, port: number) {
             finish();
           }
           socket.on('message', output);
-          socket.send(JSON.stringify([file.download ? 'read' : 'list', file.path || '.']));
+          socket.send(hostFileFrame(request));
           socket.send('eof');
           return () => { socket.off('message', output); };
         },
@@ -498,7 +507,7 @@ export function listen(store: Store, web: string, port: number) {
       const device = devices.get(id);
       const info = device?.projects.get(target);
       if (!device || !info) return socket.close(1008, 'Unknown device or project');
-      streams.open(device.socket, { project: target, name }, {
+      streams.open(device.socket, { kind: 'exec', project: target, command: name }, {
         caller: socket,
         timeout: 10000,
         attachOnly: true,

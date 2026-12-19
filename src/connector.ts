@@ -1,4 +1,5 @@
 import { lifecycle, type ProjectStorageFactory } from './projects.ts';
+import { hostFileFrame, readConnectorRequest, readPreviewFrame } from './connector-request.ts';
 import { saveLocalDevice } from './config.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
@@ -6,8 +7,8 @@ import { WebSocket } from 'ws';
 import { dial, fileReader, token, validName, type RemoteConnection } from './transport.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
-import { proxyPreview, validPort, validServicePath, type PreviewRequest } from './preview-stream.ts';
-import { parseProjectOperation, performProjectOperation } from './project-operation.ts';
+import { proxyPreview } from './preview-stream.ts';
+import { performProjectOperation } from './project-operation.ts';
 
 function terminalSize(value: unknown): TerminalSize {
   const { cols, rows } = value as TerminalSize;
@@ -239,69 +240,50 @@ export async function runConnector(
       delay = 500;
     });
     control.on('message', (raw, binary) => {
-      let request;
-      try {
-        request = JSON.parse(raw.toString());
-      } catch {
-        return control.terminate();
-      }
-      if (binary || !validName(request?.ticket)) return control.terminate();
-      const operation = request.kind === 'projectOperation' ? parseProjectOperation(request) : undefined;
-      if (request.kind !== undefined && !operation) return control.terminate();
+      const request = !binary && readConnectorRequest(raw.toString());
+      if (!request) return connection.terminate();
       const socket = dial('/attach/' + device + '/' + request.ticket, credential, remote);
       sessions.add(socket);
       socket.once('close', () => sessions.delete(socket));
-      if (operation) {
-        socket.once('message', (data, binary) => {
-          if (binary || data.toString() !== 'ready') return socket.close(1008, 'Invalid project request');
-          if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
-          socket.send(JSON.stringify(performProjectOperation(driver, operation)));
-        });
-        return;
-      }
-      const project = projects.get(request.project);
-      const command =
-        project?.commands.get(request.name) ??
-        (project && validName(request.name) ? request.name : undefined);
-      socket.once('message', (data) => {
-        if (request.preview === 'service' || request.preview === 'file') {
-          const current = projects.get(request.project);
-          const status = current?.lifecycle?.status;
-          if (!current || current.cwd !== request.cwd ||
-              (status && status !== 'active' && status !== 'completed'))
+      socket.once('message', (data, binary) => {
+        if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
+        if (binary) return socket.close(1008, 'Invalid request payload');
+        const text = data.toString();
+        if (request.kind === 'projectOperation') {
+          if (text !== 'ready') return socket.close(1008, 'Invalid project request');
+          return socket.send(JSON.stringify(performProjectOperation(driver, { project: request.project, action: request.action })));
+        }
+        if (request.kind === 'exec') {
+          const project = projects.get(request.project);
+          if (!project) return socket.close(1008, 'Project unavailable');
+          const command = project.commands.get(request.command) ?? request.command;
+          return void launchExec(socket, driver, project, command, text);
+        }
+        const current = projects.get(request.project);
+        const status = current?.lifecycle?.status;
+        if (!current || current.cwd !== request.cwd || (status && status !== 'active' && status !== 'completed'))
+          return socket.close(1008, 'Project unavailable');
+        if (request.kind === 'hostFile') {
+          if (registeredReader(current) !== request.reader)
             return socket.close(1008, 'Project unavailable');
-          try {
-            const input = JSON.parse(data.toString()) as PreviewRequest;
-            const target = request.preview === 'service'
-              ? validPort(request.port) && validServicePath(input.path) && preview?.service(current, request.port, input.path)
-              : input.method === 'GET' && !input.upgrade && typeof input.path === 'string' &&
-                preview?.file?.(current, input.path, request.download === true);
-            if (!target) {
-              socket.send(JSON.stringify({ status: 403, headers: {} }));
-              socket.send('eof');
-              return;
-            }
-            return proxyPreview(socket, input, target);
-          } catch {
-            return socket.close(1011, 'Project preview unavailable');
+          if (text !== hostFileFrame(request)) return socket.close(1008, 'Invalid file request');
+          return void launchExec(socket, driver, current, current.commands.get(request.reader)!, text);
+        }
+        const input = readPreviewFrame(text, request);
+        if (!input) return socket.close(1008, 'Invalid preview request');
+        try {
+          const target = request.kind === 'service'
+            ? preview?.service(current, request.port, request.path)
+            : preview?.file?.(current, request.path, request.download);
+          if (!target) {
+            socket.send(JSON.stringify({ status: 403, headers: {} }));
+            socket.send('eof');
+            return;
           }
+          return proxyPreview(socket, input, target);
+        } catch {
+          return socket.close(1011, 'Project preview unavailable');
         }
-        if (request.file === true) {
-          const current = projects.get(request.project);
-          const status = current?.lifecycle?.status;
-          const reader = current && registeredReader(current);
-          if (
-            !current ||
-            current.cwd !== request.cwd ||
-            !reader ||
-            request.name !== reader ||
-            (status && status !== 'active' && status !== 'completed')
-          )
-            return socket.close(1008, 'Project unavailable');
-          return void launchExec(socket, driver, current, current.commands.get(reader)!, data.toString());
-        }
-        if (!project || !command) return socket.close(1008, 'Project unavailable');
-        void launchExec(socket, driver, project, command, data.toString());
       });
     });
     control.on('close', (code, reason) => {

@@ -8,9 +8,11 @@ import { ApiError, type ProjectInfo } from './api.ts';
 import { configDir, savedLocalDevice } from './config.ts';
 import type { savedRegistration } from './daemon-config.ts';
 import { daemonLocal } from './daemon-local.ts';
+import type { PreviewExchange } from './daemon-preview.ts';
 import { daemonRemote } from './daemon-remote.ts';
 import { localSocketPath, statPath } from './local-socket.ts';
 import { input, manageProjects, Problem, reply, type ProjectFile } from './management.ts';
+import { serviceRoute, type ServiceRoute } from './preview-http.ts';
 import type { ProjectFileOutput } from './project-files.ts';
 import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
 import { validName } from './transport.ts';
@@ -21,6 +23,7 @@ type ProjectBackend = {
   changeProject(device: string, operation: ProjectOperation, signal: AbortSignal): Promise<ProjectLifecycle | undefined>;
   file(device: string, name: string, file: ProjectFile, headers: IncomingHttpHeaders,
     output: ProjectFileOutput, signal: AbortSignal): Promise<void>;
+  service(route: ServiceRoute, exchange: PreviewExchange): Promise<void>;
   prepareExec(device: string, name: string, command: string, signal: AbortSignal): Promise<(socket: WebSocket) => void>;
 };
 
@@ -39,6 +42,7 @@ export async function startDaemon(options: {
 
   const local = await daemonLocal(device, registration?.previewPorts);
   const privatePath = join(configDir, '.sock-' + randomUUID().slice(-8));
+  const services = new AbortController();
   let stopping = false;
   function isLocal(target: string) {
     return target === 'local' || target === device;
@@ -51,6 +55,8 @@ export async function startDaemon(options: {
     const caller = new AbortController();
     res.once('close', () => caller.abort());
     try {
+      const route = serviceRoute(req.url!);
+      if (route) return await backend(route.device).service(route, { req, out: res, signal: services.signal });
       if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
       const path = req.url!;
       if (req.method === 'POST' && path === '/v1/local/login')
@@ -118,12 +124,17 @@ export async function startDaemon(options: {
   http.on('upgrade', async (req, stream, head) => {
     const caller = new AbortController();
     const handshakeEnded = () => stream.destroy();
-    stream.once('close', () => caller.abort());
-    stream.once('end', handshakeEnded);
-    // Detect a client leaving while the upstream handshake is pending.
-    stream.read(0);
     stream.on('error', () => stream.destroy());
     try {
+      const route = serviceRoute(req.url!);
+      if (route) {
+        if (req.headers.upgrade?.toLowerCase() !== 'websocket') throw new Problem(400, 'Expected WebSocket upgrade');
+        return await backend(route.device).service(route, { req, out: stream, signal: services.signal, head });
+      }
+      stream.once('close', () => caller.abort());
+      stream.once('end', handshakeEnded);
+      // Detect a client leaving while the upstream handshake is pending.
+      stream.read(0);
       if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
       const parts = req.url!.split('/');
       const [, version, action, target, name, command] = parts;
@@ -162,6 +173,7 @@ export async function startDaemon(options: {
   function stop() {
     if (stopping) return;
     stopping = true;
+    services.abort();
     remote.close();
     local.close();
     for (const socket of server.clients) socket.terminate();

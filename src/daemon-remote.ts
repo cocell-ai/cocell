@@ -3,11 +3,13 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo } from './api.ts';
 import { runConnector } from './connector.ts';
 import { loginRemote, remoteActor, type savedRegistration } from './daemon-config.ts';
+import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import type { Driver } from './drivers/driver.ts';
 import { Problem, type ProjectFile } from './management.ts';
+import type { ServiceRoute } from './preview-http.ts';
 import { fileRequestHeaders, fileResponseHeaders, type ProjectFileOutput } from './project-files.ts';
 import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
-import { dial, relay } from './transport.ts';
+import { connectionOptions, dial, relay } from './transport.ts';
 
 export function daemonRemote(device: string, server?: string, registration?: ReturnType<typeof savedRegistration>) {
   const upstreamServer = server ?? registration?.connection.url;
@@ -107,6 +109,16 @@ export function daemonRemote(device: string, server?: string, registration?: Ret
         if (deadline.aborted) throw new Problem(504, 'File read timed out');
         throw error;
       }
+    },
+    service(route: ServiceRoute, exchange: PreviewExchange) {
+      const actor = requireActor();
+      const { url, tls } = connectionOptions('/', actor);
+      url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+      const { device, project, port, path } = route;
+      return proxyDaemonService(exchange, {
+        url, tls, path: '/v1/projects/' + device + '/' + project + '/services/' + port + path,
+        headers: { 'x-cocell-authorization': 'Bearer ' + actor.credential },
+      });
     },
     prepareExec,
     async register(driver: Driver) {

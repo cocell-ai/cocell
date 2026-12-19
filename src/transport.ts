@@ -7,7 +7,9 @@ export const validName = (value: unknown): value is string =>
 export const validToken = (value: unknown): value is string =>
   typeof value === 'string' && /^[!-~]+$/.test(value);
 
-export function fileReader(project: string, commands: string[]) {
+export type FileReader = 'cocell-read' | 'cocell-admin-read';
+
+export function fileReader(project: string, commands: string[]): FileReader | undefined {
   if (project === 'admin' && commands.includes('cocell-admin-read')) return 'cocell-admin-read';
   if (commands.includes('cocell-read')) return 'cocell-read';
 }
