@@ -1,21 +1,21 @@
 import { WebSocket } from 'ws';
 import type { IncomingHttpHeaders } from 'node:http';
-import { centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo } from './api.ts';
+import { centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo, type ProjectLifecycle } from './api.ts';
 import { runConnector } from './connector.ts';
-import { loginRemote, remoteActor, type savedRegistration } from './daemon-config.ts';
+import { loginRemote, remoteActor, waitForDeviceIdentity, type savedRegistration } from './daemon-config.ts';
 import { centerPreviewTarget, proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import type { Driver } from './drivers/driver.ts';
 import { Problem, type ProjectFile } from './management.ts';
 import type { ServiceRoute } from './preview-http.ts';
 import { fileRequestHeaders, fileResponseHeaders, type ProjectFileOutput } from './project-files.ts';
-import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
+import type { ProjectOperation } from './project-operation.ts';
 import { dial, relay } from './transport.ts';
 
-export function daemonRemote(device: string, server?: string, registration?: ReturnType<typeof savedRegistration>) {
+export function daemonRemote(server?: string, registration?: ReturnType<typeof savedRegistration>) {
   const upstreamServer = server ?? registration?.connection.url;
-  if (registration && (device !== registration.device || upstreamServer !== registration.connection.url))
-    throw Error('Daemon device and Server must match the saved Connector registration');
-  let stopping = false;
+  if (registration && upstreamServer !== registration.connection.url)
+    throw Error('Server must match the saved Connector registration');
+  const registrationLifetime = new AbortController();
   let stopRegistration: (() => void) | undefined;
 
   function requireActor() {
@@ -122,17 +122,19 @@ export function daemonRemote(device: string, server?: string, registration?: Ret
     prepareExec,
     async register(driver: Driver) {
       if (!registration) return;
+      const { connection } = registration;
+      const { signal } = registrationLifetime;
       try {
-        const connection = registration.connection;
+        const device = await waitForDeviceIdentity(connection, signal);
         const close = await runConnector(device, connection.credential, driver, { connection });
-        if (stopping) close();
+        if (signal.aborted) close();
         else stopRegistration = close;
       } catch {
-        console.error('Could not connect this device to the CoCell Server');
+        if (!signal.aborted) console.error('Could not register this device with the CoCell Server');
       }
     },
     close() {
-      stopping = true;
+      registrationLifetime.abort();
       stopRegistration?.();
     },
   };

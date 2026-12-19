@@ -2,7 +2,7 @@ import { clientSettings } from './config.ts';
 import { WebSocket } from 'ws';
 import { connect as connectSocket } from 'node:net';
 import { PassThrough } from 'node:stream';
-import { dial, validName, forward } from './transport.ts';
+import { deviceExecTarget, dial, validExecTarget, validName, forward } from './transport.ts';
 
 // Select one complete credential set. Never mix saved credentials with a URL override.
 export function loadClientConfig() {
@@ -36,8 +36,8 @@ function firstMessage(socket: WebSocket): Promise<string> {
 }
 
 function execSocket(target: string, command: string, socketPath?: string) {
-  const parts = target.split('/');
-  if (parts.length !== 2 || !parts.every(validName) || !validName(command))
+  const [device, project, extra] = target.split('/');
+  if (extra !== undefined || !validName(device) || !validExecTarget(project) || !validName(command))
     throw new Error('Expected DEVICE/PROJECT and a command name');
   const path = '/v1/exec/' + target + '/' + command;
   if (socketPath !== undefined) {
@@ -101,6 +101,10 @@ export function openExec(target: string, command: string, args: string[], signal
     }
   })();
   return { stdin, stdout, stderr, done, close };
+}
+
+export function openDeviceExec(device: string, command: string, args: string[], signal?: AbortSignal, socketPath?: string) {
+  return openExec(device + '/' + deviceExecTarget, command, args, signal, socketPath);
 }
 
 export async function exec(target: string, command: string, args: string[], tty = false, socketPath?: string) {

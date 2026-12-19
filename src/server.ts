@@ -1,22 +1,24 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { hostFileFrame, type PreviewOpen } from './connector-request.ts';
+import type { ProjectLifecycle } from './api.ts';
+import type { PreviewOpen } from './connector-request.ts';
 import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, projectOperationValue, reply, scope, type ProjectFile } from './management.ts';
-import type { Project as DriverProject } from './drivers/driver.ts';
-import { fileReader, relay, token, validName } from './transport.ts';
+import { deviceExecTarget, relay, token, validExecTarget, validName } from './transport.ts';
 import { forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 import { readProjectResult, type ProjectOperation } from './project-operation.ts';
-import { fileDownloadHeaders, fileRequestHeaders, projectFileLimit, projectFileStderrLimit, projectFileTimeout } from './project-files.ts';
+import { fileRequestHeaders } from './project-files.ts';
+import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 
 interface Project {
   cwd: string;
   commands: string[];
-  lifecycle?: DriverProject['lifecycle'];
+  lifecycle?: ProjectLifecycle;
   capabilities?: { files?: true; ports?: true };
+  fileTimeout?: number;
 }
 
 interface Device {
@@ -37,8 +39,6 @@ function parseProjects(raw: string) {
     if (
       !validName(item?.name) ||
       projects.has(item.name) ||
-      // Older Connectors published an internal command as a project.
-      item.internal === true ||
       typeof item.cwd !== 'string' ||
       !item.cwd ||
       !Array.isArray(item.commands) ||
@@ -52,22 +52,24 @@ function parseProjects(raw: string) {
       (!l ||
         !['active', 'completed', 'archived', 'pending', 'failed'].includes(l.status) ||
         typeof l.managed !== 'boolean' ||
-        !(l.completedAt === null || Number.isSafeInteger(l.completedAt)) ||
-        (l.sandbox && (!validName(l.sandbox.box) || !validName(l.sandbox.volumeId))))
+        !(l.completedAt === null || Number.isSafeInteger(l.completedAt)))
     )
       return;
     const files = item.capabilities?.files === true ? true : undefined;
+    const timeout = item.capabilities?.fileTimeout;
+    const fileTimeout = files && Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 60000
+      ? timeout : undefined;
     const ports = item.capabilities?.ports === true ? true : undefined;
     projects.set(item.name, {
       cwd: item.cwd,
       commands: item.commands,
+      fileTimeout,
       ...(files || ports ? { capabilities: { files, ports } } : {}),
       ...(l && {
         lifecycle: {
           status: l.status,
           managed: l.managed,
           completedAt: l.completedAt,
-          sandbox: l.sandbox && { box: l.sandbox.box, volumeId: l.sandbox.volumeId, remote: true },
         },
       }),
     });
@@ -84,11 +86,6 @@ type ProjectStream = {
   cancel(error: Problem): void;
 };
 
-function availableReader(name: string, project: Project) {
-  if (previewAvailable(project) && project.capabilities?.files)
-    return fileReader(name, project.commands);
-}
-
 function previewAvailable(project: Project) {
   const status = project.lifecycle?.status;
   return !status || status === 'active' || status === 'completed';
@@ -99,17 +96,20 @@ export async function serve() {
   if (web.length < 16) throw Error('COCELL_WEB_TOKEN must be at least 16 characters');
   const url = process.env.COCELL_DATABASE_URL;
   if (!url) throw Error('Set COCELL_DATABASE_URL');
+  const pairingOrigin = process.env.COCELL_PAIRING_WEB_ORIGIN
+    ? pairingWebOrigin(process.env.COCELL_PAIRING_WEB_ORIGIN) : undefined;
   const store = database(url);
   try {
     await store.check();
+    if (pairingOrigin) await store.pairing.check();
   } catch {
     await store.close();
     throw Error('PostgreSQL unavailable or missing CoCell schema');
   }
-  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310));
+  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin);
 }
 
-export function listen(store: Store, web: string, port: number) {
+export function listen(store: Store, web: string, port: number, pairingOrigin?: string) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
   const streams = connectorStreams();
@@ -129,13 +129,26 @@ export function listen(store: Store, web: string, port: number) {
     const items = [];
     for (const [device, entry] of devices) {
       if (scopeId && device !== scopeId) continue;
-      for (const [project, details] of entry.projects) items.push({ device, project, ...details });
+      for (const [project, { fileTimeout, ...details }] of entry.projects)
+        items.push({ device, project, ...details });
     }
     return items;
   }
   const http = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
     try {
       const version = generation;
+      const pairingPath = /^\/v1\/device-pairings(?:\/([a-f0-9]{8})(?:\/(approve|claim))?)?$/.exec(req.url ?? '');
+      if (pairingPath) {
+        if (!pairingOrigin) throw new Problem(404, 'Device pairing is disabled');
+        const path = pairingPath.slice(1).filter((value): value is string => value !== undefined);
+        const result = await devicePairing(req, path, store.pairing, pairingOrigin, async () => {
+          const actor = await authenticate(req);
+          guard(version);
+          return actor;
+        });
+        if (!res.writableEnded && !res.destroyed) reply(res, 200, result);
+        return;
+      }
       const route = serviceRoute(req.url!);
       const actor = await authenticate(req, !!route);
       guard(version);
@@ -193,19 +206,18 @@ export function listen(store: Store, web: string, port: number) {
         clearTimeout(timer);
         return await projectService(service, req, stream, actor, head);
       }
-      // Preserve /open for connectors with an older CLI.
-      if (req.url?.startsWith('/v1/exec/')) req.url = '/open/' + req.url.slice('/v1/exec/'.length);
-      const parts = req.url!.slice(1).split('/');
+      const exec = req.url?.startsWith('/v1/exec/');
+      const path = exec ? req.url!.slice('/v1'.length) : req.url;
+      const parts = path?.slice(1).split('/') ?? [];
       const [route, id] = parts;
-      const connector =
-        (route === 'register' && parts.length === 2) || (route === 'attach' && parts.length === 3);
-      const cli =
-        (route === 'open' && parts.length === 4) || (route === 'list' && parts.length === 1);
-      if (!req.url?.startsWith('/') || (!cli && !connector) || !parts.every(validName))
+      const connector = !exec &&
+        ((route === 'register' && parts.length === 2) || (route === 'attach' && parts.length === 3));
+      if (!path?.startsWith('/') || (!connector && !(exec && parts.length === 4)) ||
+          !parts.every((part, index) => exec && index === 2 ? validExecTarget(part) : validName(part)))
         throw new Problem(404, 'Invalid route');
       const actor = await authenticate(req);
       guard(version);
-      if ((connector && actor.id !== id) || (!connector && id && scope(actor) && actor.id !== id))
+      if ((connector || scope(actor)) && actor.id !== id)
         throw new Problem(403, 'Outside device scope');
       if (stream.destroyed) return;
       server.handleUpgrade(req, stream, head, (socket) => {
@@ -262,6 +274,7 @@ export function listen(store: Store, web: string, port: number) {
   ) {
     if (out.destroyed) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
+      const fileTimeout = operation.kind === 'file' ? project.fileTimeout : undefined;
       const read = { device, actor: actor.id, project: operation.project, cwd: project.cwd, permits, cancel: finish };
       let proxy: ReturnType<typeof forwardPreview> | undefined;
       function handshakeEnded() {
@@ -281,10 +294,12 @@ export function listen(store: Store, web: string, port: number) {
       projectStreams.add(read);
       const close = streams.open(device.socket, operation, {
         caller: out,
-        timeout: 10000,
-        attachOnly: true,
+        timeout: fileTimeout ?? 10000,
+        attachOnly: fileTimeout ? undefined : true,
         ended(reason) {
-          finish(new Problem(reason === 'timeout' ? 504 : 502, 'Project service connection closed'));
+          const timedOut = reason === 'timeout';
+          finish(new Problem(timedOut ? 504 : 502,
+            fileTimeout ? (timedOut ? 'File read timed out' : 'File connection closed') : 'Project service connection closed'));
         },
         attach(channel) {
           proxy = forwardPreview(channel, req, out, input, finish, head, download);
@@ -311,104 +326,14 @@ export function listen(store: Store, web: string, port: number) {
     if (!device) throw new Problem(409, 'Device offline');
     const project = device.projects.get(name);
     if (!project) throw new Problem(404, 'Unknown project');
-    const reader = availableReader(name, project);
-    if (!reader) {
-      const permits = (p: Project) => previewAvailable(p) && p.capabilities?.files === true && !availableReader(name, p);
-      if (!permits(project)) throw new Problem(409, 'Project file access unavailable');
-      const headers = fileRequestHeaders(req.headers);
-      return openHttpPreview(device, {
-        project, actor, permits, req, out: res,
-        operation: { kind: 'driverFile', project: name, cwd: project.cwd, ...file },
-        input: { method: 'GET', path: file.path, headers },
-        download: file.download ? file.path : undefined,
-      });
-    }
-    if (reader === 'cocell-admin-read' && actor.role !== 'admin')
-      throw new Problem(403, 'Admin required');
-    if (res.destroyed) return Promise.resolve();
-
-    return new Promise<void>((resolve, reject) => {
-      const read = {
-        device, actor: actor.id, project: name, cwd: project.cwd, cancel: finish,
-        permits: (p: Project) => availableReader(name, p) === reader,
-      };
-      const chunks: Buffer[] = [];
-      let size = 0;
-      let stderr = 0;
-      let channel: WebSocket | undefined;
-      function resume() {
-        channel?.resume();
-      }
-      function finish(error?: Problem) {
-        if (!projectStreams.delete(read)) return;
-        res.off('drain', resume);
-        close();
-        if (error) reject(error);
-        else resolve();
-      }
-      projectStreams.add(read);
-      const request = { kind: 'hostFile' as const, project: name, cwd: project.cwd, reader, ...file };
-      const close = streams.open(device.socket, request, {
-        caller: res,
-        timeout: projectFileTimeout,
-        ended(reason) {
-          finish(
-            reason === 'timeout'
-              ? new Problem(504, 'File read timed out')
-              : new Problem(502, 'File connection closed'),
-          );
-        },
-        attach(socket) {
-          channel = socket;
-          function output(raw: RawData, binary: boolean) {
-            if (!projectStreams.has(read)) return;
-            if (binary) {
-              const data = raw as Buffer;
-              if (data[0] === 2) {
-                if ((stderr += data.length - 1) > projectFileStderrLimit)
-                  finish(new Problem(502, 'Invalid file response'));
-                return;
-              }
-              if (data[0] !== 1) return finish(new Problem(502, 'Invalid file response'));
-              const bytes = data.subarray(1);
-              if (!bytes.length) return;
-              if ((size += bytes.length) > projectFileLimit)
-                return finish(new Problem(413, 'File or directory exceeds limit'));
-              if (!file.download) chunks.push(bytes);
-              else {
-                if (!res.headersSent) res.writeHead(200, fileDownloadHeaders(file.path));
-                if (!res.write(bytes) && !socket.isPaused) {
-                  socket.pause();
-                  res.once('drain', resume);
-                }
-              }
-              return;
-            }
-            const code = raw.toString();
-            if (code === '3') return finish(new Problem(404, 'File unavailable'));
-            if (code === '4') return finish(new Problem(413, 'File or directory exceeds limit'));
-            if (code !== '0') return finish(new Problem(502, 'File read failed'));
-            if (file.download) {
-              if (!res.headersSent) res.writeHead(200, fileDownloadHeaders(file.path));
-              res.end();
-            } else {
-              let entries;
-              try {
-                entries = JSON.parse(Buffer.concat(chunks, size).toString());
-              } catch {
-                return finish(new Problem(502, 'Invalid directory response'));
-              }
-              if (!Array.isArray(entries)) return finish(new Problem(502, 'Invalid directory response'));
-              reply(res, 200, entries);
-            }
-            finish();
-          }
-          socket.on('message', output);
-          socket.send(hostFileFrame(request));
-          socket.send('eof');
-          return () => { socket.off('message', output); };
-        },
-      });
+    if (!project.capabilities?.files || !previewAvailable(project))
+      throw new Problem(409, 'Project file access unavailable');
+    return openHttpPreview(device, {
+      project, actor, req, out: res,
+      permits: (p) => previewAvailable(p) && p.capabilities?.files === true && p.fileTimeout === project.fileTimeout,
+      operation: { kind: 'file', project: name, cwd: project.cwd, ...file },
+      input: { method: 'GET', path: file.path, headers: fileRequestHeaders(req.headers) },
+      download: file.download ? file.path : undefined,
     });
   }
 
@@ -468,12 +393,8 @@ export function listen(store: Store, web: string, port: number) {
     socket.on('error', () => socket.terminate());
     alive.add(socket);
     socket.on('pong', () => alive.add(socket));
-    const [, route, id, target, name] = req.url!.split('/');
-    const actor = identities.get(socket)!;
-    if (route === 'list') {
-      socket.send(JSON.stringify(onlineProjects(scope(actor))));
-      return socket.close();
-    }
+    const path = req.url!.startsWith('/v1/exec/') ? req.url!.slice('/v1'.length) : req.url!;
+    const [, route, id, target, name] = path.split('/');
     if (route === 'register') {
       const timer = setTimeout(() => socket.terminate(), 15000);
       let active: Device | undefined;
@@ -503,10 +424,10 @@ export function listen(store: Store, web: string, port: number) {
       });
       return;
     }
-    if (route === 'open') {
+    if (route === 'exec') {
       const device = devices.get(id);
-      const info = device?.projects.get(target);
-      if (!device || !info) return socket.close(1008, 'Unknown device or project');
+      if (!device || (target !== deviceExecTarget && !device.projects.has(target)))
+        return socket.close(1008, 'Unknown device or project');
       streams.open(device.socket, { kind: 'exec', project: target, command: name }, {
         caller: socket,
         timeout: 10000,

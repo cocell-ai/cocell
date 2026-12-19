@@ -33,15 +33,16 @@ Rotation reactivates a revoked device. ${clientHelp}`,
     `cocell serve
 
 Set COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Initialize PostgreSQL with sql/schema.sql.
+For browser pairing, apply sql/device-pairings.sql and set COCELL_PAIRING_WEB_ORIGIN.
 Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   ],
   [
     'connect',
-    `cocell connect [--device NAME] [--server URL] [--token TOKEN|-] [--background] [--preview-ports|--no-preview-ports]
+    `cocell connect [--server URL] [--token TOKEN|-] [--background] [--preview-ports|--no-preview-ports]
 cocell connect [--driver host|cellbox] CONFIG.json
 
-connect  Use --token - to read the device token from stdin or set COCELL_DEVICE_TOKEN.
-After device login, connect uses the saved ID and token by default. Otherwise the default ID is local.
+connect  Supply --server URL to pair a new device in the Web UI, or --token - to read an existing device token.
+The Server resolves the device ID from its token. After device login, connect can reuse that token.
 With no URL override, use the address and TLS paths from client.env when available.
 --background saves private device settings and enables the Linux systemd user service.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
@@ -50,7 +51,6 @@ Use --no-preview-ports or top-level previewPorts: false to disable it on the nex
 Project processes inherit the device token and client TLS paths for same-device list and exec.
 Host CONFIG.json (default)
 {
-  "device": "laptop",
   "projects": [
     { "name": "app", "cwd": "./app", "commands": [{ "name": "pwd", "path": "/bin/pwd" }] },
     { "name": "api", "cwd": "./api", "commands": [{ "name": "cat", "path": "/bin/cat" }] }

@@ -1,6 +1,7 @@
 import { closeSync, lstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPrivate } from './config.ts';
+import { validName } from './transport.ts';
 import type { Snapshot } from './drivers/archive.ts';
 
 export type Job = 'create' | 'archive' | 'restore';
@@ -31,7 +32,7 @@ function privateDatabase(path: string) {
 
 export async function openProjectState(
   root: string,
-  device: string,
+  device: string | undefined,
   archives: string,
   validate: (record: unknown) => ProjectState,
 ) {
@@ -74,10 +75,11 @@ export async function openProjectState(
       records.set(project.name, project);
     }
     function checkOwner(previousDevice: unknown, previousArchives: unknown) {
-      if (previousDevice !== device) throw Error('Lifecycle directory belongs to another device');
+      if (!validName(previousDevice) || (device !== undefined && previousDevice !== device)) throw Error('Lifecycle directory belongs to another device');
       if (previousArchives !== undefined && previousArchives !== archives)
         throw Error('Archive location changed');
     }
+    let ownerDevice = device ?? 'local';
     if (owner) {
       checkOwner(owner.device, owner.archives);
       for (const row of rows) load(JSON.parse(row.state as string), row.name as string);
@@ -93,10 +95,11 @@ export async function openProjectState(
         }
         if (!Array.isArray(manifest?.projects)) throw Error('Invalid project manifest');
         checkOwner(manifest.device, manifest.archives);
+        ownerDevice = manifest.device;
         for (const value of manifest.projects) load(value);
       }
       // The metadata row is also the migration marker. Commit it together with every project.
-      db.prepare('INSERT INTO lifecycle VALUES (1, ?, ?)').run(device, archives);
+      db.prepare('INSERT INTO lifecycle VALUES (1, ?, ?)').run(ownerDevice, archives);
     }
     db.exec('COMMIT');
     return { records, save, close: () => db.close() };

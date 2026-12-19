@@ -2,54 +2,58 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { deviceFile } from './config.ts';
-import { savedRegistration, serverOrigin } from './daemon-config.ts';
-import { backgroundDaemon, createPrivate } from './device.ts';
+import { createPrivate, deviceFile } from './config.ts';
+import { deviceIdentity, savedRegistration, serverOrigin } from './daemon-config.ts';
+import { backgroundDaemon } from './device.ts';
 import { startDaemon } from './daemon-entry.ts';
-import { connectionOptions, validName, validToken } from './transport.ts';
+import { validToken } from './transport.ts';
+import { pairConnector } from './pair-connector.ts';
 
 async function main() {
   const { values } = parseArgs({ options: {
-    device: { type: 'string' }, server: { type: 'string' }, token: { type: 'string' },
-    background: { type: 'boolean' }, help: { type: 'boolean' },
+    server: { type: 'string' }, token: { type: 'string' },
+    pair: { type: 'boolean' }, background: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('cocelld [--device NAME] [--server URL] [--token -] [--background]');
+    console.log('cocelld [--server URL] [--pair | --token -] [--background]');
     return;
   }
-  const device = values.device;
-  if (device !== undefined && !validName(device)) throw Error('Expected a CoCell device name');
   const server = values.server === undefined ? undefined : serverOrigin(values.server);
   let registration = savedRegistration();
+  if (values.pair) {
+    if (!server || values.token !== undefined || registration)
+      throw Error('Use --server URL --pair for a new device registration');
+    const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
+    registration = { connection: await pairConnector(server, cert && resolve(cert), key && resolve(key)), previewPorts: true };
+    if (values.background) return backgroundDaemon([], () => true);
+  }
   if (values.token !== undefined) {
-    if (values.token !== '-' || !server || !device) throw Error('Use --device NAME --server URL --token -');
+    if (values.token !== '-' || !server) throw Error('Use --server URL --token -');
     const credential = readFileSync(0, 'utf8').trim();
     if (!validToken(credential)) throw Error('Expected a valid Connector token');
     const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
     const connection = { url: server, credential, cert: cert && resolve(cert), key: key && resolve(key) };
-    connectionOptions('/', connection);
     if (values.background && registration) throw Error('Refusing to overwrite saved Connector registration');
-    registration = { device, connection, previewPorts: true };
+    await deviceIdentity(connection);
+    registration = { connection, previewPorts: true };
     if (values.background) {
       return backgroundDaemon([], () => {
-        createPrivate(deviceFile, JSON.stringify({ device, url: server, token: credential, cert: connection.cert, key: connection.key }, null, 2) + '\n');
+        createPrivate(deviceFile, JSON.stringify({ url: server, token: credential, cert: connection.cert, key: connection.key }, null, 2) + '\n');
         return true;
       });
     }
   }
   if (values.background) {
-    if (registration && ((device && device !== registration.device) || (server && server !== registration.connection.url)))
-      throw Error('Daemon device and Server must match the saved Connector registration');
-    return backgroundDaemon([
-      ...(device ? ['--device', device] : []), ...(server ? ['--server', server] : []),
-    ], () => false);
+    if (registration && server && server !== registration.connection.url)
+      throw Error('Server must match the saved Connector registration');
+    return backgroundDaemon(server ? ['--server', server] : [], () => false);
   }
   // Daemon credentials are held in explicit connections, never in project process environments.
   delete process.env.COCELL_WEB_TOKEN;
   delete process.env.COCELL_DEVICE_TOKEN;
   delete process.env.COCELL_CLIENT_CERT;
   delete process.env.COCELL_CLIENT_KEY;
-  return startDaemon({ device, server, registration });
+  return startDaemon({ server, registration });
 }
 
 main().catch((error) => {

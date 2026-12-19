@@ -4,8 +4,8 @@ import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { ApiError, type ProjectInfo } from './api.ts';
-import { configDir, savedLocalDevice } from './config.ts';
+import { ApiError, type ProjectInfo, type ProjectLifecycle } from './api.ts';
+import { configDir } from './config.ts';
 import type { savedRegistration } from './daemon-config.ts';
 import { daemonLocal } from './daemon-local.ts';
 import type { PreviewExchange } from './daemon-preview.ts';
@@ -14,8 +14,8 @@ import { localSocketPath, statPath } from './local-socket.ts';
 import { input, manageProjects, Problem, reply, type ProjectFile } from './management.ts';
 import { serviceRoute, type ServiceRoute } from './preview-http.ts';
 import type { ProjectFileOutput } from './project-files.ts';
-import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
-import { validName } from './transport.ts';
+import type { ProjectOperation } from './project-operation.ts';
+import { validExecTarget, validName } from './transport.ts';
 
 type ProjectBackend = {
   listProjects(signal: AbortSignal): Promise<ProjectInfo[]>;
@@ -28,24 +28,21 @@ type ProjectBackend = {
 };
 
 export async function startDaemon(options: {
-  device?: string;
   server?: string;
   registration?: ReturnType<typeof savedRegistration>;
 }) {
   const { registration } = options;
-  const device = options.device ?? registration?.device ?? savedLocalDevice({ legacy: false })?.device ?? 'local';
-  if (!validName(device)) throw Error('Expected a Local Connector device name');
-  const remote = daemonRemote(device, options.server, registration);
+  const remote = daemonRemote(options.server, registration);
   const path = localSocketPath(true);
   const occupied = () => Error('Local Connector socket path is occupied: ' + path + '. Stop the active Connector or inspect the stale path.');
   if (statPath(path)) throw occupied();
 
-  const local = await daemonLocal(device, registration?.previewPorts);
+  const local = await daemonLocal(registration?.previewPorts);
   const privatePath = join(configDir, '.sock-' + randomUUID().slice(-8));
   const services = new AbortController();
   let stopping = false;
   function isLocal(target: string) {
-    return target === 'local' || target === device;
+    return target === 'local';
   }
   function backend(target: string): ProjectBackend {
     return isLocal(target) ? local : remote;
@@ -140,7 +137,7 @@ export async function startDaemon(options: {
       const parts = req.url!.split('/');
       const [, version, action, target, name, command] = parts;
       if (parts.length !== 6 || parts[0] !== '' || version !== 'v1' || action !== 'exec' ||
-          !validName(target) || !validName(name) || !validName(command))
+          !validName(target) || !validExecTarget(name) || !validName(command))
         throw new Problem(404, 'Invalid execution route');
       const exec = await backend(target).prepareExec(target, name, command, caller.signal);
       if (stream.destroyed || stopping) return stream.destroy();
@@ -188,5 +185,5 @@ export async function startDaemon(options: {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   local.start();
-  await remote.register(local.driver);
+  void remote.register(local.driver);
 }

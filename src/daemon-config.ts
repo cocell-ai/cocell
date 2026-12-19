@@ -1,5 +1,6 @@
 import { join } from 'node:path';
-import { centerApi, type ClientIdentity } from './api.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ApiError, centerApi, type ClientIdentity } from './api.ts';
 import { clientSettings, configDir, deviceFile, readPrivate, writePrivate } from './config.ts';
 import { Problem } from './management.ts';
 import { connectionUrl, validName, validToken, type RemoteConnection } from './transport.ts';
@@ -20,16 +21,46 @@ export function remoteActor(server?: string): RemoteConnection | undefined {
   return { url, credential, cert: client.COCELL_CLIENT_CERT, key: client.COCELL_CLIENT_KEY };
 }
 
+export async function deviceIdentity(connection: RemoteConnection, signal?: AbortSignal) {
+  const actor = await centerApi<ClientIdentity>(connection, 'me', 'GET', undefined, signal);
+  if (actor.kind !== 'device' || !validName(actor.id) || actor.id === 'local')
+    throw new Problem(403, 'Expected a token for a registered device with a non-reserved ID');
+  return actor.id;
+}
+
+const retryableNetworkErrors = new Set([
+  'ABORT_ERR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND',
+]);
+
+export function retryableCenterError(error: unknown) {
+  return error instanceof ApiError ? error.status >= 500 || error.status === 429
+    : error instanceof Error && retryableNetworkErrors.has((error as NodeJS.ErrnoException).code ?? '');
+}
+
+export async function waitForDeviceIdentity(connection: RemoteConnection, signal?: AbortSignal) {
+  let retry = 500;
+  for (;;) {
+    try {
+      return await deviceIdentity(connection, signal);
+    } catch (error) {
+      if (signal?.aborted || !retryableCenterError(error)) throw error;
+      if (retry === 500) console.error('Waiting for the CoCell Server to become available');
+      await delay(retry, undefined, { signal });
+      retry = Math.min(retry * 2, 15000);
+    }
+  }
+}
+
 export function savedRegistration() {
   const raw = readPrivate(deviceFile);
   if (raw === undefined) return;
   const config = JSON.parse(raw);
-  if (!validName(config?.device) || !validToken(config.token) || typeof config.url !== 'string')
+  if (!validToken(config?.token) || typeof config.url !== 'string')
     throw Error('Invalid Connector registration settings');
   const connection: RemoteConnection = {
     url: serverOrigin(config.url), credential: config.token, cert: config.cert, key: config.key,
   };
-  return { device: config.device, connection, previewPorts: config.previewPorts !== false };
+  return { connection, previewPorts: config.previewPorts !== false };
 }
 
 export async function loginRemote(data: Record<string, unknown>, server?: string) {
@@ -50,7 +81,6 @@ export async function loginRemote(data: Record<string, unknown>, server?: string
     throw new Problem(502, 'Invalid login response');
   const config: Record<string, string> = { COCELL_URL: url };
   config[actor.kind === 'web' ? 'COCELL_WEB_TOKEN' : 'COCELL_DEVICE_TOKEN'] = credential;
-  if (actor.kind === 'device') config.COCELL_DEVICE_ID = actor.id;
   if (cert) config.COCELL_CLIENT_CERT = cert;
   if (key) config.COCELL_CLIENT_KEY = key;
   const content = Object.entries(config).map(([name, value]) => {

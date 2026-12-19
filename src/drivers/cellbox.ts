@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ProjectState, ProjectStorageFactory } from '../projects.ts';
+import { relativeProjectFilePath } from '../project-files.ts';
 import { validName } from '../transport.ts';
 import { DriverError, type Driver, type Project } from './driver.ts';
 import { host } from './host.ts';
@@ -27,6 +28,7 @@ type Box = Omit<BoxPlan, 'volumes'> & {
 };
 const id = () => 'cc-' + randomUUID();
 const home = '/home/agent';
+const workspace = home + '/workspace';
 
 export function cellbox(
   device: string,
@@ -50,9 +52,9 @@ export function cellbox(
   const prefix = url.pathname.replace(/\/$/, '') + '/v1/boxes/';
   const headers = { 'x-cellbox-client-id': client };
   let configured = new Map<string, { cwd: string; box: string }>();
+  let managed = new Map<string, { cwd: string; box: string }>();
   function boxFor(project: Project) {
-    if (project.lifecycle?.managed) return project.lifecycle.sandbox?.box;
-    const binding = configured.get(project.name);
+    const binding = (project.lifecycle?.managed ? managed : configured).get(project.name);
     if (binding?.cwd === project.cwd) return binding.box;
   }
 
@@ -89,7 +91,9 @@ export function cellbox(
       file(project, path, download) {
         const box = boxFor(project);
         if (!box) return;
-        const query = new URLSearchParams({ path: path || '.' });
+        const relative = relativeProjectFilePath(path, project.cwd) ?? relativeProjectFilePath(path, workspace);
+        if (relative === undefined || (download && !relative)) return;
+        const query = new URLSearchParams({ path: relative || '.' });
         if (!download) query.set('list', '1');
         return {
           url,
@@ -100,11 +104,12 @@ export function cellbox(
     },
   };
   return revision
-    ? { ...processDriver, projectStorage: projectStorage(device, bindings, revision) }
+    ? { ...processDriver, projectStorage: projectStorage(device, bindings, revision, (items) => { managed = items; }) }
     : processDriver;
 }
 
-function projectStorage(device: string, bindings: string, revision: string): ProjectStorageFactory {
+function projectStorage(device: string, bindings: string, revision: string,
+  update: (items: Map<string, { cwd: string; box: string }>) => void): ProjectStorageFactory {
   return (root, save) => {
     const file = join(root, 'bindings.json');
     process.env.CELLBOX_PROJECTS_FILE = file;
@@ -133,25 +138,24 @@ function projectStorage(device: string, bindings: string, revision: string): Pro
         if (p.candidate) p.box = p.candidate;
         delete p.candidate;
       },
-      sandbox(p: CellboxProject) {
-        if (p.box && !p.archived && !p.job)
-          return { box: p.box.box, volumeId: p.box.volumes[1].volumeId, remote: true };
-      },
-      publish(items) {
+      publish(records: Iterable<CellboxProject>) {
         const config = JSON.parse(readFileSync(bindings, 'utf8'));
         if (config.device !== undefined && config.device !== device)
           throw new DriverError('Project busy or unavailable');
-        const projects = [
-          ...config.projects,
-          ...items.flatMap(({ name, cwd, lifecycle }) =>
-            lifecycle?.sandbox ? [{ name, cwd, sandbox: lifecycle.sandbox }] : [],
-          ),
-        ];
+        const items = [];
+        const next = new Map<string, { cwd: string; box: string }>();
+        for (const { name, cwd, box, archived, job, failed } of records) {
+          if (!box || archived || job || failed) continue;
+          items.push({ name, cwd, sandbox: { box: box.box, volumeId: box.volumes[1].volumeId, remote: true } });
+          next.set(name, { cwd, box: box.box });
+        }
+        const projects = [...config.projects, ...items];
         const text = JSON.stringify(projects);
         if (published !== text) {
           save(file, { device, projects });
           published = text;
         }
+        update(next);
       },
     };
   };
@@ -176,7 +180,7 @@ async function boxPlan(revisionId: string, source?: BoxPlan): Promise<BoxPlan> {
     box: id(),
     ownerKey: source?.ownerKey ?? id(),
     profileId: revision.profileId,
-    volumes: [home, home + '/workspace'].map((mountPath) => ({ volumeId: id(), mountPath })),
+    volumes: [home, workspace].map((mountPath) => ({ volumeId: id(), mountPath })),
   };
 }
 

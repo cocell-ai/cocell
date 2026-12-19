@@ -2,19 +2,14 @@ import { isAbsolute } from 'node:path';
 import type { PassThrough } from 'node:stream';
 import { validName } from '../transport.ts';
 import type { PreviewTarget } from '../preview-stream.ts';
-import type { ProjectLifecycle, ProjectOperation } from '../project-operation.ts';
+import type { ProjectLifecycle } from '../api.ts';
+import type { ProjectOperation } from '../project-operation.ts';
 
 export interface Project {
   name: string;
   cwd: string;
   commands: Map<string, string>;
-  localFiles?: true;
-  lifecycle?: {
-    managed: boolean;
-    status: 'active' | 'completed' | 'archived' | 'pending' | 'failed';
-    completedAt: number | null;
-    sandbox?: { box: string; volumeId: string; remote: true };
-  };
+  lifecycle?: ProjectLifecycle;
 }
 
 export interface TerminalSize {
@@ -38,8 +33,21 @@ export interface Driver {
     file?(project: Project, path: string, download: boolean): PreviewTarget | undefined;
   };
   list(): Promise<Project[]>;
-  exec(project: Project, path: string, args: string[], io: IO): Promise<number>;
+  exec(project: Project | undefined, path: string, args: string[], io: IO): Promise<number>;
   changeProject?(operation: ProjectOperation): ProjectLifecycle;
+}
+
+export function deviceCommand(projects: Iterable<Project>, command: string) {
+  let path: string | undefined;
+  for (const project of projects) {
+    const status = project.lifecycle?.status;
+    if (status && status !== 'active' && status !== 'completed') continue;
+    const registered = project.commands.get(command);
+    if (!registered) continue;
+    if (path !== undefined && registered !== path) return;
+    path = registered;
+  }
+  return path;
 }
 
 export function commands(items: unknown) {

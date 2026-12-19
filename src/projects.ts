@@ -15,7 +15,8 @@ import { validName } from './transport.ts';
 import { DriverError, type Driver, type Project } from './drivers/driver.ts';
 import { identity, recover, release, snapshot } from './drivers/archive.ts';
 import { openProjectState, type Job, type ProjectState } from './project-state.ts';
-import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
+import type { ProjectLifecycle } from './api.ts';
+import type { ProjectOperation } from './project-operation.ts';
 export type { ProjectState } from './project-state.ts';
 
 interface ProjectStorage {
@@ -23,8 +24,7 @@ interface ProjectStorage {
   prepareArchive(project: ProjectState): Promise<(() => Promise<void>) | undefined>;
   prepareRestore(project: ProjectState, persist: () => void): Promise<void>;
   finishRestore(project: ProjectState): void;
-  sandbox(project: ProjectState): NonNullable<Project['lifecycle']>['sandbox'];
-  publish(items: Project[]): void;
+  publish(records: Iterable<ProjectState>): void;
 }
 
 export type ProjectStorageFactory = (root: string, write: typeof save) => ProjectStorage;
@@ -49,10 +49,9 @@ function hasDriverState(project: ProjectState) {
 }
 
 export async function lifecycle(
-  device: string,
+  device: string | undefined,
   base: Driver,
   dir: string,
-  fixed?: string,
   createStorage?: ProjectStorageFactory,
 ): Promise<Driver & { close(): void }> {
   if (!isAbsolute(dir))
@@ -85,7 +84,6 @@ export async function lifecycle(
       (p.job !== undefined && !['create', 'archive', 'restore'].includes(p.job))
     )
       throw Error('Invalid project manifest');
-    if (p.name === fixed) throw Error('Fixed project conflicts with lifecycle storage');
     if (!createStorage && hasDriverState(p))
       throw Error('Lifecycle directory requires its original project driver');
     return p;
@@ -123,7 +121,6 @@ export async function lifecycle(
         status,
         completedAt: p.completedAt ?? null,
         managed: p.managed,
-        sandbox: storage?.sandbox(p),
       },
     };
   }
@@ -196,7 +193,7 @@ export async function lifecycle(
   }
 
   function change({ action, project: name }: ProjectOperation): ProjectLifecycle {
-    if (name === fixed || closing || running) throw busy();
+    if (closing || running) throw busy();
     const existing = current(name);
     let p = records.get(name);
     let job: Job | undefined;
@@ -209,7 +206,7 @@ export async function lifecycle(
         !/^[a-z0-9](?:[a-z0-9-]{0,42}[a-z0-9])?$/.test(name)
       )
         throw busy();
-      if (template && (!source || source.name === fixed))
+      if (template && !source)
         throw new DriverError('Unknown COCELL_PROJECT_TEMPLATE');
       p = {
         name,
@@ -297,11 +294,12 @@ export async function lifecycle(
           start(p, 'archive');
         if (p.managed) items.push(view(p));
       }
-      storage?.publish(items);
+      storage?.publish(records.values());
       return items;
     },
     async exec(project, path, args, io) {
       if (closing) throw busy();
+      if (!project) return base.exec(undefined, path, args, io);
       const p = records.get(project.name);
       if (p?.managed) {
         if (p.job || p.archived || p.cwd !== project.cwd || identity(p.cwd) !== p.identity)

@@ -10,9 +10,17 @@ export type ProjectFileOutput = {
 };
 
 export function validProjectFilePath(path: unknown, download: boolean): path is string {
-  return typeof path === 'string' && (!download || !!path) && path.length <= 4096 &&
-    !/[\\\x00-\x1f\x7f]/.test(path) &&
-    (!path || !path.split('/').some((part) => !part || part === '.' || part === '..'));
+  if (typeof path !== 'string' || path.length > 4096 ||
+    /[\\\x00-\x1f\x7f]/.test(path)) return false;
+  const relative = path.startsWith('/') ? path.slice(1) : path;
+  return relative ? !relative.split('/').some((part) => !part || part === '.' || part === '..') : !download;
+}
+
+export function relativeProjectFilePath(path: string, root: string) {
+  if (!path.startsWith('/')) return path;
+  if (path === root) return '';
+  const prefix = root.endsWith('/') ? root : root + '/';
+  if (path.startsWith(prefix)) return path.slice(prefix.length);
 }
 
 export function attachment(path: string) {
