@@ -68,6 +68,7 @@ cocell project remove NAME
 cocell project create|inspect|complete|archive|restore DEVICE/NAME
 
 Normal devices manage their own projects. Admin devices and Web credentials can manage all.
+Use local/NAME for the Host Connector registered on this machine with the current Server.
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
 COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
 Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
@@ -91,6 +92,7 @@ ${clientHelp}`,
     `cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
 Use a device/project returned by cocell list. Pass separate arguments.
+Use local/PROJECT for the Host Connector registered on this machine with the current Server.
 Configured command aliases take priority over executables on the Connector PATH.
 -it requests a Host PTY with interactive stdin and merged output. Requires a local terminal.
 Example: cocell exec laptop/app -- pwd
@@ -131,8 +133,10 @@ async function main() {
   if (command === 'exec') {
     const tty = args[0] === '-it';
     if (tty) args.shift();
-    if (args[1] === '--' && args[2])
-      return (await import('./client.ts')).exec(args[0], args[2], args.slice(3), tty);
+    if (args[1] === '--' && args[2]) {
+      const { cliTarget } = await import('./cli-target.ts');
+      return (await import('./client.ts')).exec(cliTarget(args[0]), args[2], args.slice(3), tty);
+    }
   }
   throw new Error(help.get(command) ?? usage);
 }

@@ -1,9 +1,22 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseEnv } from 'node:util';
 
 export const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell');
+export const deviceFile = join(configDir, 'device.json');
+const localDeviceFile = join(configDir, 'local-device.json');
 
 export function readPrivate(file: string) {
   let fd;
@@ -31,4 +44,31 @@ export function clientSettings() {
   if (!values.COCELL_URL || (!values.COCELL_WEB_TOKEN && !values.COCELL_DEVICE_TOKEN))
     throw new Error('Expected COCELL_URL and COCELL_WEB_TOKEN or COCELL_DEVICE_TOKEN in ' + file);
   return values;
+}
+
+export function savedLocalDevice() {
+  const contents = readPrivate(localDeviceFile) ?? readPrivate(deviceFile);
+  if (contents !== undefined) {
+    try {
+      const { device, url } = JSON.parse(contents);
+      return { device, url };
+    } catch {
+      throw Error('Invalid saved Host Connector identity');
+    }
+  }
+}
+
+export function saveLocalDevice(device: string, url: string) {
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  const temp = localDeviceFile + '.' + randomUUID();
+  try {
+    writeFileSync(temp, JSON.stringify({ device, url }) + '\n', {
+      flag: 'wx',
+      mode: 0o600,
+      flush: true,
+    });
+    renameSync(temp, localDeviceFile);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }

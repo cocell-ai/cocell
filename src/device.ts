@@ -14,13 +14,12 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { configDir, clientSettings, readPrivate } from './config.ts';
+import { configDir, deviceFile, clientSettings, readPrivate, saveLocalDevice } from './config.ts';
 import { runConnector } from './connector.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { connectionOptions, validName, validToken } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
-const deviceFile = join(configDir, 'device.json');
 
 function readJSON(file: string) {
   const contents = readPrivate(file);
@@ -218,5 +217,7 @@ export function device(args: string[]) {
       key: env.COCELL_CLIENT_KEY,
     });
   env.COCELL_DEVICE_TOKEN = token;
-  runConnector(device, token, host(managedProjects()));
+  runConnector(device, token, host(managedProjects()), {
+    onRegistrationSent: (origin) => saveLocalDevice(device, origin),
+  });
 }

@@ -19,8 +19,8 @@ export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_
   return value;
 }
 
-export function connectionOptions(path: string) {
-  const url = new URL(path, process.env.COCELL_URL ?? 'ws://127.0.0.1:7310');
+export function connectionUrl(path: string, server = process.env.COCELL_URL ?? 'ws://127.0.0.1:7310') {
+  const url = new URL(path, server);
   if (url.protocol === 'https:') url.protocol = 'wss:';
   if (url.protocol === 'http:') url.protocol = 'ws:';
   if (url.username || url.password) throw new Error('Credentials in server URL are not allowed');
@@ -30,6 +30,11 @@ export function connectionOptions(path: string) {
   ) {
     throw new Error('Use wss:// for remote connections');
   }
+  return url;
+}
+
+export function connectionOptions(path: string) {
+  const url = connectionUrl(path);
   const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
   if ((cert || key) && (!cert || !key || url.protocol !== 'wss:'))
     throw new Error('Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY with a wss:// URL');

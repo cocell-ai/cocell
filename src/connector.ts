@@ -1,4 +1,5 @@
 import { lifecycle, type ProjectStorageFactory } from './projects.ts';
+import { saveLocalDevice } from './config.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
@@ -127,14 +128,19 @@ export async function connect(file: string, mode = 'host') {
     const { cellbox } = await import('./drivers/cellbox.ts');
     return runConnector(device, credential, cellbox(device, file, load));
   }
-  return runConnector(device, credential, host(load));
+  return runConnector(device, credential, host(load), {
+    onRegistrationSent: (origin) => saveLocalDevice(device, origin),
+  });
 }
 
 export function runConnector(
   device: string,
   credential: string,
   driver: Driver & { projectStorage?: ProjectStorageFactory },
-  interval = 1000,
+  {
+    interval = 1000,
+    onRegistrationSent,
+  }: { interval?: number; onRegistrationSent?: (origin: string) => void } = {},
 ) {
   const dir = process.env.COCELL_PROJECT_DIR;
   const localFiles = driver.localFiles;
@@ -186,7 +192,16 @@ export function runConnector(
             capabilities: registeredReader(item) ? { files: true } : undefined,
           })),
         );
-        if (last !== registration) connection.send(registration);
+        if (last !== registration)
+          connection.send(registration, (error) => {
+            if (error || !onRegistrationSent || connection.readyState !== WebSocket.OPEN) return;
+            try {
+              onRegistrationSent(new URL(connection.url).origin);
+              onRegistrationSent = undefined;
+            } catch {
+              console.error('Could not save the local Host Connector identity');
+            }
+          });
         last = registration;
       } catch (error) {
         if (connection.readyState !== WebSocket.OPEN) return;

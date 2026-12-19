@@ -10,7 +10,18 @@ import {
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { api } from './api.ts';
+import {
+  changeProject,
+  createDevice,
+  inspectProject,
+  listDevices,
+  listProjects,
+  revokeDevice,
+  rotateDevice,
+  updateDevice,
+  whoAmI,
+} from './api.ts';
+import { cliTarget } from './cli-target.ts';
 import { configDir } from './config.ts';
 import { validName, validToken } from './transport.ts';
 
@@ -61,7 +72,7 @@ async function login(args: string[]) {
   if (!validToken(secret)) throw Error('Invalid token');
   process.env.COCELL_URL = url.origin;
   process.env.COCELL_DEVICE_TOKEN = secret;
-  const actor = await api('me');
+  const actor = await whoAmI();
   if (actor.kind !== 'web' && (actor.kind !== 'device' || !validName(actor.id)))
     throw Error('Invalid login response');
   const key = actor.kind === 'web' ? 'COCELL_WEB_TOKEN' : 'COCELL_DEVICE_TOKEN';
@@ -98,7 +109,7 @@ async function device(args: string[]) {
       out: { type: 'string' },
     },
   });
-  if (action === 'list' && id === undefined && !Object.keys(values).length) return api('devices');
+  if (action === 'list' && id === undefined && !Object.keys(values).length) return listDevices();
   const issue = action === 'create' || action === 'rotate';
   if (
     !validName(id) ||
@@ -107,20 +118,24 @@ async function device(args: string[]) {
     (!['create', 'update'].includes(action) && values.role !== undefined)
   )
     throw Error('Invalid device arguments');
-  if (action === 'update') return api('devices/' + id, 'PATCH', { role: values.role });
-  if (action === 'revoke') return api('devices/' + id + '/token', 'DELETE');
+  const { role } = values;
+  if (role !== undefined && role !== 'normal' && role !== 'admin')
+    throw Error('Expected normal or admin');
+  if (action === 'update') {
+    if (role === undefined) throw Error('Expected normal or admin');
+    return updateDevice(id, role);
+  }
+  if (action === 'revoke') return revokeDevice(id);
   if (!issue) throw Error('Unknown device operation');
   const fd = values.out !== undefined ? openSync(values.out, 'wx', 0o600) : undefined;
   let issued = false;
   try {
-    const result =
-      action === 'create'
-        ? await api('devices', 'POST', { id, role: values.role })
-        : await api('devices/' + id + '/rotate', 'POST');
+    const result = action === 'create' ? await createDevice(id, role) : await rotateDevice(id);
     issued = true;
     if (fd !== undefined) {
-      writeFileSync(fd, result.token + '\n');
-      delete result.token;
+      const { token, ...record } = result;
+      writeFileSync(fd, token + '\n');
+      return record;
     }
     return result;
   } finally {
@@ -135,19 +150,18 @@ export async function manage(command: string, args: string[]) {
   let result;
   if (command === 'login') result = await login(args);
   else if (command === 'device') result = await device(args);
-  else if (command === 'whoami' && !args.length) result = await api('me');
+  else if (command === 'whoami' && !args.length) result = await whoAmI();
   else if (command === 'list' && (!args.length || (args.length === 1 && args[0] === '--all'))) {
-    const items = await api('projects');
-    result = args.length ? items : items.filter((item: { online: boolean }) => item.online);
+    const items = await listProjects();
+    result = args.length ? items : items.filter((item) => item.online);
   } else if (command === 'project') {
-    const [action, target] = args;
-    const parts = target?.split('/');
-    if (args.length !== 2 || parts.length !== 2 || !parts.every(validName))
-      throw Error('Expected DEVICE/PROJECT');
-    if (action === 'create')
-      result = await api('projects', 'POST', { device: parts[0], name: parts[1] });
-    else if (action === 'inspect') result = await api('projects/' + target);
-    else result = await api('projects/' + target + '/' + action, 'POST');
+    const [action, input] = args;
+    if (args.length !== 2) throw Error('Expected DEVICE/PROJECT');
+    const target = cliTarget(input);
+    if (action === 'inspect') result = await inspectProject(target);
+    else if (action === 'create' || action === 'complete' || action === 'archive' || action === 'restore')
+      result = await changeProject(target, action);
+    else throw Error('Invalid project action');
   } else throw Error('Invalid arguments');
   console.log(JSON.stringify(result));
 }
