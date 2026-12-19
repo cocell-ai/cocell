@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type ServerResponse } from 'node:http';
+import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, reply, scope, type ProjectFile } from './management.ts';
 import type { Project as DriverProject } from './drivers/driver.ts';
@@ -17,7 +17,6 @@ interface Project {
 interface Device {
   socket: WebSocket;
   projects: Map<string, Project>;
-  clients: Set<WebSocket>;
 }
 
 function parseProjects(raw: string) {
@@ -68,7 +67,6 @@ function parseProjects(raw: string) {
   return projects;
 }
 
-type Pending = { device: Device; attach(socket: WebSocket): void };
 type FileRead = {
   device: Device;
   actor: string | null;
@@ -119,7 +117,7 @@ export function listen(store: Store, web: string, port: number) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
   const registering = new Set<string>();
-  const waiting = new Map<string, Pending>();
+  const streams = connectorStreams();
   const fileReads = new Set<FileRead>();
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
   const identities = new WeakMap<WebSocket, Identity>();
@@ -228,36 +226,36 @@ export function listen(store: Store, web: string, port: number) {
     if (res.destroyed) return Promise.resolve();
 
     return new Promise<void>((resolve, reject) => {
-      const ticket = randomUUID();
       const read = { device, actor: actor.id, project: name, cwd: project.cwd, reader, cancel: finish };
-      const timer = setTimeout(() => finish(new Problem(504, 'File read timed out')), 20000);
       const chunks: Buffer[] = [];
       let size = 0;
       let stderr = 0;
       let channel: WebSocket | undefined;
-      function disconnected() {
-        finish(new Problem(502, 'File connection closed'));
-      }
       function resume() {
         channel?.resume();
       }
       function finish(error?: Problem) {
         if (!fileReads.delete(read)) return;
-        clearTimeout(timer);
-        waiting.delete(ticket);
-        res.off('close', disconnected).off('drain', resume);
-        channel?.off('close', disconnected).terminate();
+        res.off('drain', resume);
+        close();
         if (error) reject(error);
         else resolve();
       }
       fileReads.add(read);
-      res.once('close', disconnected);
-      waiting.set(ticket, {
-        device,
+      const request = { project: name, name: reader, file: true, cwd: project.cwd };
+      const close = streams.open(device.socket, request, {
+        caller: res,
+        timeout: 20000,
+        ended(reason) {
+          finish(
+            reason === 'timeout'
+              ? new Problem(504, 'File read timed out')
+              : new Problem(502, 'File connection closed'),
+          );
+        },
         attach(socket) {
           channel = socket;
-          socket.once('close', disconnected);
-          socket.on('message', (raw, binary) => {
+          function output(raw: RawData, binary: boolean) {
             if (!fileReads.has(read)) return;
             if (binary) {
               const data = raw as Buffer;
@@ -299,17 +297,13 @@ export function listen(store: Store, web: string, port: number) {
               reply(res, 200, entries);
             }
             finish();
-          });
+          }
+          socket.on('message', output);
           socket.send(JSON.stringify([file.download ? 'read' : 'list', file.path || '.']));
           socket.send('eof');
+          return () => { socket.off('message', output); };
         },
       });
-      device.socket.send(
-        JSON.stringify({ ticket, project: name, name: reader, file: true, cwd: project.cwd }),
-        (error) => {
-          if (error) disconnected();
-        },
-      );
     });
   }
 
@@ -317,41 +311,36 @@ export function listen(store: Store, web: string, port: number) {
   function lifecycle(id: string, name: string, action: string, res: ServerResponse) {
     const device = devices.get(id);
     if (!device) throw new Problem(409, 'Device offline');
-    const controlSocket = device.socket;
     const project = 'cocell-projects';
     const control = device.projects.get(project);
     if (!control?.internal || !control.commands.includes('project'))
       throw new Problem(409, 'Lifecycle unavailable');
     if (name === project) throw new Problem(400, 'Reserved project');
+    if (res.destroyed) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      let channel: WebSocket | undefined;
       let body = '';
-      const ticket = randomUUID();
-      const timer = setTimeout(
-        () => finish(new Problem(504, 'Project operation timed out, inspect before retrying')),
-        15000,
-      );
-      function disconnected() {
-        finish(new Problem(502, 'Connection closed, inspect project state'));
-      }
+      let finished = false;
       function finish(error?: Problem, value?: unknown) {
-        clearTimeout(timer);
-        waiting.delete(ticket);
-        res.off('close', disconnected);
-        controlSocket.off('close', disconnected);
-        channel?.off('close', disconnected);
-        channel?.close();
+        if (finished) return;
+        finished = true;
+        close();
         if (error) reject(error);
         else resolve(value);
       }
-      res.once('close', disconnected);
-      device.socket.once('close', disconnected);
-      waiting.set(ticket, {
-        device,
+      const close = streams.open(device.socket, { project, name: 'project' }, {
+        caller: res,
+        timeout: 15000,
+        gracefulClose: true,
+        ended(reason) {
+          finish(
+            reason === 'timeout'
+              ? new Problem(504, 'Project operation timed out, inspect before retrying')
+              : new Problem(502, 'Connection closed, inspect project state'),
+          );
+        },
         attach(socket) {
-          channel = socket;
-          socket.once('close', disconnected);
-          socket.on('message', (raw, binary) => {
+          function output(raw: RawData, binary: boolean) {
+            if (finished) return;
             if (binary) {
               const data = raw as Buffer;
               if (data[0] === 1) body += data.subarray(1).toString();
@@ -365,12 +354,13 @@ export function listen(store: Store, web: string, port: number) {
             } catch {
               finish(new Problem(502, 'Invalid project response'));
             }
-          });
+          }
+          socket.on('message', output);
           socket.send(JSON.stringify([action, name]));
           socket.send('eof');
+          return () => { socket.off('message', output); };
         },
       });
-      device.socket.send(JSON.stringify({ ticket, project, name: 'project' }));
     });
   }
 
@@ -411,13 +401,10 @@ export function listen(store: Store, web: string, port: number) {
       let active: Device | undefined;
       socket.once('close', () => {
         clearTimeout(timer);
+        streams.disconnect(socket);
         if (active) {
           registering.delete(id);
           if (devices.get(id) === active) devices.delete(id);
-          for (const client of active.clients) client.terminate();
-          for (const read of fileReads) {
-            if (read.device === active) read.cancel(new Problem(502, 'File connection closed'));
-          }
         }
       });
       let publishing = Promise.resolve();
@@ -426,7 +413,7 @@ export function listen(store: Store, web: string, port: number) {
         if (!projects || (!active && registering.has(id)))
           return socket.close(1008, 'Invalid projects or duplicate device');
         if (!active) {
-          active = { socket, projects, clients: new Set() };
+          active = { socket, projects };
           registering.add(id);
         }
         socket.pause();
@@ -461,44 +448,43 @@ export function listen(store: Store, web: string, port: number) {
       const device = devices.get(id);
       const info = device?.projects.get(target);
       if (!device || !info || info.internal) return socket.close(1008, 'Unknown device or project');
-      const ticket = randomUUID();
-      device.clients.add(socket);
-      const timeout = setTimeout(() => {
-        if (waiting.delete(ticket)) socket.close(1011, 'Command connection timed out');
-      }, 10000);
-      socket.once('close', () => {
-        clearTimeout(timeout);
-        waiting.delete(ticket);
-        device.clients.delete(socket);
-      });
-      waiting.set(ticket, {
-        device,
+      streams.open(device.socket, { project: target, name }, {
+        caller: socket,
+        timeout: 10000,
+        attachOnly: true,
+        gracefulClose: true,
+        ended(reason) {
+          if (reason === 'timeout') socket.close(1011, 'Command connection timed out');
+          else if (reason === 'channelClosed') socket.close();
+          else if (reason === 'connectorClosed') socket.terminate();
+        },
         attach(channel) {
-          clearTimeout(timeout);
           if (socket.readyState !== WebSocket.OPEN) return channel.terminate();
-          relay(socket, channel);
-          relay(channel, socket);
+          const stopInput = relay(socket, channel);
+          const stopOutput = relay(channel, socket);
           socket.send('ready');
+          return () => {
+            stopInput();
+            stopOutput();
+          };
         },
       });
-      device.socket.send(JSON.stringify({ ticket, project: target, name }));
       return;
     }
-    const pending = waiting.get(target);
-    if (!pending || pending.device !== devices.get(id)) return socket.close(1008, 'Unknown ticket');
-    waiting.delete(target);
-    pending.attach(socket);
+    if (!streams.attach(devices.get(id)?.socket, target, socket))
+      return socket.close(1008, 'Unknown ticket');
   });
   return http.listen(port, process.env.COCELL_BIND ?? '127.0.0.1');
 }
 
 function relay(source: WebSocket, destination: WebSocket) {
-  source.on('message', (data, binary) => {
+  function forward(data: RawData, binary: boolean) {
     source.pause();
     destination.send(data, { binary }, (error) => {
       if (error) source.terminate();
       else source.resume();
     });
-  });
-  source.once('close', () => destination.close());
+  }
+  source.on('message', forward);
+  return () => { source.off('message', forward); };
 }
