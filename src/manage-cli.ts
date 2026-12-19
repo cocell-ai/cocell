@@ -6,13 +6,16 @@ import {
   closeSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 import {
   changeProject,
   daemonApi,
   inspectProject,
   listDevices,
+  listProjectFiles,
   listProjects,
+  openProjectFile,
   type DeviceRecord,
 } from './api.ts';
 import { validName, validToken } from './transport.ts';
@@ -125,6 +128,14 @@ export async function manage(command: string, args: string[], socketPath: string
   else if (command === 'device') result = await device(args, socketPath);
   else if (command === 'whoami' && !args.length) result = await daemonApi(socketPath, 'me');
   else if (command === 'list' && !args.length) result = await listProjects(socketPath);
+  else if (command === 'file') {
+    const [action, target, path] = args;
+    if (action === 'list' && target && args.length <= 3)
+      result = await listProjectFiles(target, path, undefined, socketPath);
+    else if (action === 'download' && target && path && args.length === 3)
+      return pipeline(await openProjectFile(target, path, undefined, socketPath), process.stdout);
+    else throw Error('Use file list DEVICE/PROJECT [PATH] or file download DEVICE/PROJECT PATH');
+  }
   else if (command === 'project') {
     const [action, input] = args;
     if (args.length !== 2) throw Error('Expected DEVICE/PROJECT');

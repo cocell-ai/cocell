@@ -1,4 +1,4 @@
-import { request as http, type IncomingMessage } from 'node:http';
+import { request as http, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
 import { request as https } from 'node:https';
 import { connectionOptions, token, validName, type RemoteConnection } from './transport.ts';
 import { loadClientConfig } from './client.ts';
@@ -20,6 +20,7 @@ function requestApi(
   timeout = 20000,
   socketPath?: string,
   connection?: RemoteConnection,
+  extraHeaders?: OutgoingHttpHeaders,
 ) {
   const body = data ? JSON.stringify(data) : undefined;
   const deadline = AbortSignal.timeout(timeout);
@@ -29,6 +30,7 @@ function requestApi(
     const headers = {
       'Content-Type': 'application/json',
       ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }),
+      ...extraHeaders,
     };
     function response(res: IncomingMessage) {
       res.on('error', reject);
@@ -177,16 +179,25 @@ export function changeProject(target: string, action: ProjectChange, socketPath?
   return businessApi<ProjectLifecycle>('projects/' + target + '/' + action, socketPath, 'POST');
 }
 
-export function listProjectFiles(target: string, path = '', signal?: AbortSignal) {
+function fileEndpoint(target: string, path: string, download: boolean) {
   projectTarget(target);
-  const endpoint = 'projects/' + target + '/files?' + new URLSearchParams({ path });
-  return api<FileEntry[]>(endpoint, 'GET', undefined, signal);
+  return 'projects/' + target + (download ? '/files/content?' : '/files?') + new URLSearchParams({ path });
 }
 
-export async function openProjectFile(target: string, path: string, signal?: AbortSignal) {
-  projectTarget(target);
-  const endpoint = 'projects/' + target + '/files/content?' + new URLSearchParams({ path });
-  const response = await requestApi(endpoint, 'GET', undefined, signal, 25000);
-  if (response.statusCode !== 200) await readJson(response);
+export function centerProjectFile(
+  connection: RemoteConnection, target: string, path: string, download: boolean,
+  headers: OutgoingHttpHeaders, signal: AbortSignal,
+) {
+  return requestApi(fileEndpoint(target, path, download), 'GET', undefined, signal, 25000, undefined, connection, headers);
+}
+
+export function listProjectFiles(target: string, path = '', signal?: AbortSignal, socketPath?: string) {
+  return requestApi(fileEndpoint(target, path, false), 'GET', undefined, signal, socketPath ? 25000 : 20000, socketPath)
+    .then(readJson<FileEntry[]>);
+}
+
+export async function openProjectFile(target: string, path: string, signal?: AbortSignal, socketPath?: string) {
+  const response = await requestApi(fileEndpoint(target, path, true), 'GET', undefined, signal, 25000, socketPath);
+  if (response.statusCode !== 200 && response.statusCode !== 206) await readJson(response);
   return response;
 }

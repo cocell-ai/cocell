@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, linkSync, lstatSync, unlinkSync, type Stats } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -10,7 +10,8 @@ import type { savedRegistration } from './daemon-config.ts';
 import { daemonLocal } from './daemon-local.ts';
 import { daemonRemote } from './daemon-remote.ts';
 import { localSocketPath, statPath } from './local-socket.ts';
-import { input, manageProjects, Problem, reply } from './management.ts';
+import { input, manageProjects, Problem, reply, type ProjectFile } from './management.ts';
+import type { ProjectFileOutput } from './project-files.ts';
 import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
 import { validName } from './transport.ts';
 
@@ -18,6 +19,8 @@ type ProjectBackend = {
   listProjects(signal: AbortSignal): Promise<ProjectInfo[]>;
   inspectProject(device: string, name: string, signal: AbortSignal): Promise<ProjectInfo>;
   changeProject(device: string, operation: ProjectOperation, signal: AbortSignal): Promise<ProjectLifecycle | undefined>;
+  file(device: string, name: string, file: ProjectFile, headers: IncomingHttpHeaders,
+    output: ProjectFileOutput, signal: AbortSignal): Promise<void>;
   prepareExec(device: string, name: string, command: string, signal: AbortSignal): Promise<(socket: WebSocket) => void>;
 };
 
@@ -87,10 +90,25 @@ export async function startDaemon(options: {
         project(id, operation) {
           return backend(id).changeProject(id, operation, caller.signal);
         },
+        async file(id, name, file) {
+          await backend(id).file(id, name, file, req.headers, {
+            start(status, headers) {
+              caller.signal.throwIfAborted();
+              res.writeHead(status, headers);
+            },
+            async write(chunk, signal) {
+              signal.throwIfAborted();
+              if (!res.write(chunk)) await once(res, 'drain', { signal });
+            },
+          }, caller.signal);
+          if (!res.destroyed) res.end();
+        },
       });
-      if (!res.destroyed) reply(res, 200, response);
+      if (!res.destroyed && !res.writableEnded) reply(res, 200, response);
     } catch (error) {
-      if (!res.destroyed)
+      if (res.destroyed) return;
+      if (res.headersSent) res.destroy();
+      else
         reply(res, error instanceof Problem || error instanceof ApiError ? error.status : 503, {
           error: error instanceof Problem || error instanceof ApiError ? error.message : 'CoCell operation unavailable',
         });

@@ -85,6 +85,13 @@ Print online projects as JSON.
 ${clientHelp}`,
   ],
   [
+    'file',
+    `cocell file list DEVICE/PROJECT [PATH]
+cocell file download DEVICE/PROJECT PATH
+
+Use paths relative to the project. List writes JSON. Download writes file bytes to stdout.`,
+  ],
+  [
     'exec',
     `cocell exec [-it] DEVICE/PROJECT -- COMMAND [ARG ...]
 
@@ -112,7 +119,7 @@ async function main() {
     return console.log(help.get(command));
   if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
   if (
-    ['device', 'login', 'whoami', 'list'].includes(command) ||
+    ['device', 'login', 'whoami', 'list', 'file'].includes(command) ||
     (command === 'project' &&
       ['create', 'complete', 'archive', 'restore', 'inspect'].includes(args[0]))
   ) {

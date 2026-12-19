@@ -6,9 +6,10 @@ import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, projectOperationValue, reply, scope, type ProjectFile } from './management.ts';
 import type { Project as DriverProject } from './drivers/driver.ts';
 import { fileReader, relay, token, validName } from './transport.ts';
-import { attachment, forwardPreview, serviceRoute } from './preview-http.ts';
+import { forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 import { readProjectResult, type ProjectOperation } from './project-operation.ts';
+import { fileDownloadHeaders, fileRequestHeaders, projectFileLimit, projectFileStderrLimit, projectFileTimeout } from './project-files.ts';
 
 interface Project {
   cwd: string;
@@ -90,15 +91,6 @@ function availableReader(name: string, project: Project) {
 function previewAvailable(project: Project) {
   const status = project.lifecycle?.status;
   return !status || status === 'active' || status === 'completed';
-}
-
-function downloadHeaders(res: ServerResponse, path: string) {
-  res.writeHead(200, {
-    'content-type': 'application/octet-stream',
-    'content-disposition': attachment(path),
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-  });
 }
 
 export async function serve() {
@@ -314,10 +306,7 @@ export function listen(store: Store, web: string, port: number) {
     if (!reader) {
       const permits = (p: Project) => previewAvailable(p) && p.capabilities?.files === true && !availableReader(name, p);
       if (!permits(project)) throw new Problem(409, 'Project file access unavailable');
-      const headers = Object.fromEntries(
-        ['range', 'if-range', 'if-match', 'if-unmodified-since', 'if-none-match', 'if-modified-since']
-          .filter((key) => req.headers[key] !== undefined).map((key) => [key, req.headers[key]]),
-      );
+      const headers = fileRequestHeaders(req.headers);
       return openHttpPreview(device, name, {
         project, actor, permits, req, out: res,
         operation: { preview: 'file', download: file.download },
@@ -352,7 +341,7 @@ export function listen(store: Store, web: string, port: number) {
       const request = { project: name, name: reader, file: true, cwd: project.cwd };
       const close = streams.open(device.socket, request, {
         caller: res,
-        timeout: 20000,
+        timeout: projectFileTimeout,
         ended(reason) {
           finish(
             reason === 'timeout'
@@ -367,18 +356,18 @@ export function listen(store: Store, web: string, port: number) {
             if (binary) {
               const data = raw as Buffer;
               if (data[0] === 2) {
-                if ((stderr += data.length - 1) > (64 << 10))
+                if ((stderr += data.length - 1) > projectFileStderrLimit)
                   finish(new Problem(502, 'Invalid file response'));
                 return;
               }
               if (data[0] !== 1) return finish(new Problem(502, 'Invalid file response'));
               const bytes = data.subarray(1);
               if (!bytes.length) return;
-              if ((size += bytes.length) > (12 << 20))
+              if ((size += bytes.length) > projectFileLimit)
                 return finish(new Problem(413, 'File or directory exceeds limit'));
               if (!file.download) chunks.push(bytes);
               else {
-                if (!res.headersSent) downloadHeaders(res, file.path);
+                if (!res.headersSent) res.writeHead(200, fileDownloadHeaders(file.path));
                 if (!res.write(bytes) && !socket.isPaused) {
                   socket.pause();
                   res.once('drain', resume);
@@ -391,7 +380,7 @@ export function listen(store: Store, web: string, port: number) {
             if (code === '4') return finish(new Problem(413, 'File or directory exceeds limit'));
             if (code !== '0') return finish(new Problem(502, 'File read failed'));
             if (file.download) {
-              if (!res.headersSent) downloadHeaders(res, file.path);
+              if (!res.headersSent) res.writeHead(200, fileDownloadHeaders(file.path));
               res.end();
             } else {
               let entries;

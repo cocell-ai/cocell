@@ -1,9 +1,11 @@
 import { WebSocket } from 'ws';
-import { centerApi, type ClientIdentity, type DeviceInfo, type ProjectInfo } from './api.ts';
+import type { IncomingHttpHeaders } from 'node:http';
+import { centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo } from './api.ts';
 import { runConnector } from './connector.ts';
 import { loginRemote, remoteActor, type savedRegistration } from './daemon-config.ts';
 import type { Driver } from './drivers/driver.ts';
-import { Problem } from './management.ts';
+import { Problem, type ProjectFile } from './management.ts';
+import { fileRequestHeaders, fileResponseHeaders, type ProjectFileOutput } from './project-files.ts';
 import type { ProjectLifecycle, ProjectOperation } from './project-operation.ts';
 import { dial, relay } from './transport.ts';
 
@@ -88,6 +90,23 @@ export function daemonRemote(device: string, server?: string, registration?: Ret
       return centerApi<ProjectLifecycle>(requireActor(),
         action === 'create' ? 'projects' : 'projects/' + device + '/' + project + '/' + action,
         'POST', action === 'create' ? { device, name: project } : undefined, signal);
+    },
+    async file(device: string, name: string, file: ProjectFile, headers: IncomingHttpHeaders, out: ProjectFileOutput, signal: AbortSignal) {
+      const deadline = AbortSignal.timeout(25000);
+      const transfer = AbortSignal.any([signal, deadline]);
+      try {
+        const response = await centerProjectFile(requireActor(), device + '/' + name, file.path,
+          file.download, fileRequestHeaders(headers), transfer);
+        try {
+          out.start(response.statusCode ?? 502, fileResponseHeaders(response.headers));
+          for await (const chunk of response) await out.write(chunk, transfer);
+        } finally {
+          if (!response.complete) response.destroy();
+        }
+      } catch (error) {
+        if (deadline.aborted) throw new Problem(504, 'File read timed out');
+        throw error;
+      }
     },
     prepareExec,
     async register(driver: Driver) {
