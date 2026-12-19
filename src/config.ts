@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { parseEnv } from 'node:util';
 
 export const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell');
@@ -58,17 +58,21 @@ export function savedLocalDevice() {
   }
 }
 
-export function saveLocalDevice(device: string, url: string) {
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const temp = localDeviceFile + '.' + randomUUID();
+export function writePrivate(file: string, contents: string) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + '.' + randomUUID();
   try {
-    writeFileSync(temp, JSON.stringify({ device, url }) + '\n', {
+    writeFileSync(temp, contents, {
       flag: 'wx',
       mode: 0o600,
       flush: true,
     });
-    renameSync(temp, localDeviceFile);
+    renameSync(temp, file);
   } finally {
     rmSync(temp, { force: true });
   }
+}
+
+export function saveLocalDevice(device: string, url: string) {
+  writePrivate(localDeviceFile, JSON.stringify({ device, url }) + '\n');
 }

@@ -14,7 +14,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { configDir, deviceFile, clientSettings, readPrivate, saveLocalDevice } from './config.ts';
+import { configDir, deviceFile, clientSettings, readPrivate, saveLocalDevice, writePrivate } from './config.ts';
 import { runConnector } from './connector.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { connectionOptions, validName, validToken } from './transport.ts';
@@ -121,7 +121,7 @@ function serviceCommand() {
   throw new Error('Run the installed cocell CLI for background mode');
 }
 
-function background(settings: object) {
+function background(settings: object, previewPorts: boolean | undefined) {
   if (process.platform !== 'linux')
     throw new Error(
       'Background mode requires Linux user systemd. Use foreground connect on other systems.',
@@ -149,25 +149,39 @@ WantedBy=default.target
   if (previous !== undefined && previous !== contents)
     throw new Error('Refusing to overwrite an existing systemd unit');
   const saved = readJSON(deviceFile);
-  if (saved === undefined) createPrivate(deviceFile, JSON.stringify(settings, null, 2) + '\n');
-  else if (JSON.stringify(saved) !== JSON.stringify(settings))
-    throw new Error(
-      'Device settings already exist. Update ' + deviceFile + ' and restart the service.',
-    );
+  let changed = false;
+  if (saved === undefined) {
+    createPrivate(deviceFile, JSON.stringify({ ...settings, previewPorts }, null, 2) + '\n');
+  } else {
+    const { previewPorts: previousPreview, ...connection } = saved;
+    if (JSON.stringify(connection) !== JSON.stringify(settings))
+      throw new Error(
+        'Device settings already exist. Update ' + deviceFile + ' and restart the service.',
+      );
+    if (previewPorts !== undefined && previewPorts !== (previousPreview !== false)) {
+      writePrivate(deviceFile, JSON.stringify({ ...connection, previewPorts }, null, 2) + '\n');
+      changed = true;
+    }
+  }
   if (previous === undefined) createPrivate(unit, contents);
   systemctl('daemon-reload');
-  systemctl('enable', '--now', service);
+  if (changed) {
+    systemctl('enable', service);
+    systemctl('restart', service);
+  } else systemctl('enable', '--now', service);
   console.log('Manage with systemctl --user status|stop|restart', service);
 }
 
 export function device(args: string[]) {
   const { values } = parseArgs({
     args,
+    allowNegative: true,
     options: {
       device: { type: 'string' },
       token: { type: 'string' },
       server: { type: 'string' },
       background: { type: 'boolean' },
+      'preview-ports': { type: 'boolean' },
     },
   });
   const env = process.env;
@@ -215,9 +229,10 @@ export function device(args: string[]) {
       url,
       cert: env.COCELL_CLIENT_CERT,
       key: env.COCELL_CLIENT_KEY,
-    });
+    }, values['preview-ports']);
   env.COCELL_DEVICE_TOKEN = token;
-  runConnector(device, token, host(managedProjects()), {
+  const previewPorts = values['preview-ports'] ?? (saved?.previewPorts !== false);
+  runConnector(device, token, host(managedProjects(), previewPorts), {
     onRegistrationSent: (origin) => saveLocalDevice(device, origin),
   });
 }

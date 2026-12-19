@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import { dial, fileReader, token, validName } from './transport.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { proxyPreview, validPort, validServicePath, type PreviewRequest } from './preview-stream.ts';
 
 function terminalSize(value: unknown): TerminalSize {
   const { cols, rows } = value as TerminalSize;
@@ -128,7 +129,9 @@ export async function connect(file: string, mode = 'host') {
     const { cellbox } = await import('./drivers/cellbox.ts');
     return runConnector(device, credential, cellbox(device, file, load));
   }
-  return runConnector(device, credential, host(load), {
+  if (config.previewPorts !== undefined && typeof config.previewPorts !== 'boolean')
+    throw Error('Expected previewPorts to be a boolean');
+  return runConnector(device, credential, host(load, config.previewPorts), {
     onRegistrationSent: (origin) => saveLocalDevice(device, origin),
   });
 }
@@ -144,6 +147,7 @@ export function runConnector(
 ) {
   const dir = process.env.COCELL_PROJECT_DIR;
   const localFiles = driver.localFiles;
+  const preview = driver.preview;
   // Optional operator-supplied Host registration, independent of project templates.
   const spec = process.env.COCELL_FIXED_PROJECT;
   const project = spec ? hostProjects([JSON.parse(spec)])[0] : undefined;
@@ -183,14 +187,18 @@ export function runConnector(
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
         const registration = JSON.stringify(
-          items.map((item) => ({
-            name: item.name,
-            cwd: item.cwd,
-            commands: [...item.commands.keys()],
-            lifecycle: item.lifecycle,
-            internal: item.internal,
-            capabilities: registeredReader(item) ? { files: true } : undefined,
-          })),
+          items.map((item) => {
+            const files = !item.internal && (registeredReader(item) || preview?.file?.(item, '', false)) ? true : undefined;
+            const ports = item.internal ? undefined : preview?.ports(item);
+            return {
+              name: item.name,
+              cwd: item.cwd,
+              commands: [...item.commands.keys()],
+              lifecycle: item.lifecycle,
+              internal: item.internal,
+              capabilities: files || ports ? { files, ports } : undefined,
+            };
+          }),
         );
         if (last !== registration)
           connection.send(registration, (error) => {
@@ -243,6 +251,28 @@ export function runConnector(
       sessions.add(socket);
       socket.once('close', () => sessions.delete(socket));
       socket.once('message', (data) => {
+        if (request.preview === 'service' || request.preview === 'file') {
+          const current = projects.get(request.project);
+          const status = current?.lifecycle?.status;
+          if (!current || current.internal || current.cwd !== request.cwd ||
+              (status && status !== 'active' && status !== 'completed'))
+            return socket.close(1008, 'Project unavailable');
+          try {
+            const input = JSON.parse(data.toString()) as PreviewRequest;
+            const target = request.preview === 'service'
+              ? validPort(request.port) && validServicePath(input.path) && preview?.service(current, request.port, input.path)
+              : input.method === 'GET' && !input.upgrade && typeof input.path === 'string' &&
+                preview?.file?.(current, input.path, request.download === true);
+            if (!target) {
+              socket.send(JSON.stringify({ status: 403, headers: {} }));
+              socket.send('eof');
+              return;
+            }
+            return proxyPreview(socket, input, target);
+          } catch {
+            return socket.close(1011, 'Project preview unavailable');
+          }
+        }
         if (request.file === true) {
           const current = projects.get(request.project);
           const status = current?.lifecycle?.status;

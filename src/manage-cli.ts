@@ -151,10 +151,8 @@ export async function manage(command: string, args: string[]) {
   if (command === 'login') result = await login(args);
   else if (command === 'device') result = await device(args);
   else if (command === 'whoami' && !args.length) result = await whoAmI();
-  else if (command === 'list' && (!args.length || (args.length === 1 && args[0] === '--all'))) {
-    const items = await listProjects();
-    result = args.length ? items : items.filter((item) => item.online);
-  } else if (command === 'project') {
+  else if (command === 'list' && !args.length) result = await listProjects();
+  else if (command === 'project') {
     const [action, input] = args;
     if (args.length !== 2) throw Error('Expected DEVICE/PROJECT');
     const target = cliTarget(input);

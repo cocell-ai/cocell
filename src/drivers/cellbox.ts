@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ProjectState, ProjectStorageFactory } from '../projects.ts';
@@ -41,9 +41,64 @@ export function cellbox(
     throw Error('Set COCELL_PROJECT_DIR and COCELL_PROJECT_REVISION together for managed Cellbox projects');
   const bindings = resolve(process.env.CELLBOX_PROJECTS_FILE ?? file);
   process.env.CELLBOX_PROJECTS_FILE = bindings;
+  const client = process.env.CELLBOX_CLIENT_ID;
+  const bearer = process.env.CELLBOX_CLIENT_TOKEN;
+  const url = new URL(process.env.CELLBOX_API_URL);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      (bearer && url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))
+    throw Error('Invalid Cellbox API origin or bearer transport');
+  const prefix = url.pathname.replace(/\/$/, '') + '/v1/boxes/';
+  const headers = { 'x-cellbox-client-id': client };
+  let configured = new Map<string, { cwd: string; box: string }>();
+  function boxFor(project: Project) {
+    if (project.lifecycle?.managed) return project.lifecycle.sandbox?.box;
+    const binding = configured.get(project.name);
+    if (binding?.cwd === project.cwd) return binding.box;
+  }
 
   // The connector starts local processes even when their project has a Box binding.
-  const processDriver = { ...host(load), localFiles: undefined };
+  const processDriver: Driver = {
+    ...host(load, false),
+    localFiles: undefined,
+    async list() {
+      const items = load();
+      const config = JSON.parse(readFileSync(bindings, 'utf8'));
+      if (config.device !== undefined && config.device !== device)
+        throw new DriverError('Project binding device mismatch');
+      const next = new Map<string, { cwd: string; box: string }>();
+      for (const binding of config.projects) {
+        if (!validName(binding?.name) || !validName(binding.sandbox?.box) || typeof binding.cwd !== 'string') continue;
+        const project = items.find((item) => item.name === binding.name);
+        if (!project || realpathSync(binding.cwd) !== project.cwd) continue;
+        if (next.has(binding.name)) throw new DriverError('Duplicate project binding');
+        next.set(binding.name, { cwd: project.cwd, box: binding.sandbox.box });
+      }
+      configured = next;
+      return items;
+    },
+    preview: {
+      ports(project) {
+        if (!bearer && boxFor(project)) return true;
+      },
+      service(project, port, path) {
+        const box = boxFor(project);
+        // An authenticating gateway would need a separate credential channel to preserve application Authorization.
+        if (box && !bearer && port !== 40000 && port !== 44772)
+          return { url, path: prefix + encodeURIComponent(box) + '/services/' + port + path, headers };
+      },
+      file(project, path, download) {
+        const box = boxFor(project);
+        if (!box) return;
+        const query = new URLSearchParams({ path: path || '.' });
+        if (!download) query.set('list', '1');
+        return {
+          url,
+          path: prefix + encodeURIComponent(box) + '/files?' + query,
+          headers: bearer ? { ...headers, authorization: 'Bearer ' + bearer } : headers,
+        };
+      },
+    },
+  };
   return revision
     ? { ...processDriver, projectStorage: projectStorage(device, bindings, revision) }
     : processDriver;

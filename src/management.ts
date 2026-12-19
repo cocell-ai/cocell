@@ -20,10 +20,10 @@ export function scope(actor: Identity) {
 
 export function authorization(store: Store, webToken: string) {
   const web = Buffer.from(digest(webToken));
-  return async (req: IncomingMessage): Promise<Identity> => {
-    if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
-    const auth = req.headers.authorization;
-    const value = auth?.startsWith('Bearer ') && auth.slice(7);
+  return async (req: IncomingMessage, preview = false): Promise<Identity> => {
+    if (!preview && req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
+    const auth = preview ? req.headers['x-cocell-authorization'] : req.headers.authorization;
+    const value = typeof auth === 'string' && auth.startsWith('Bearer ') && auth.slice(7);
     if (!validToken(value)) throw new Problem(401, 'Missing credential');
     const hash = digest(value);
     if (timingSafeEqual(web, Buffer.from(hash))) return { id: null, role: 'admin' };
@@ -57,6 +57,7 @@ export type ProjectFile = { path: string; download: boolean };
 
 type Operations = {
   online(id: string): boolean;
+  projects(scope: string | null): { device: string; project: string }[];
   change(id: string, change: Change): Promise<unknown>;
   project(id: string, name: string, action: string, res: ServerResponse): Promise<unknown>;
   file(id: string, name: string, file: ProjectFile, res: ServerResponse): Promise<void>;
@@ -135,14 +136,8 @@ export async function management(
   if (resource !== 'projects') throw missing;
   if (method === 'GET' && (count === 2 || count === 4)) {
     if (id && scopeId && scopeId !== id) throw new Problem(403, 'Outside device scope');
-    const rows = await store.projects(id || scopeId);
-    const items = rows.map((p) => ({
-      ...p.details,
-      device: p.device,
-      project: p.project,
-      online: ops.online(p.device),
-    }));
-    if (!id) return items;
+    const items = ops.projects(id || scopeId).map((project) => ({ ...project, online: true }));
+    if (!id) return items.sort((a, b) => a.device.localeCompare(b.device) || a.project.localeCompare(b.project));
     const item = items.find((p) => p.project === name);
     if (!item) throw new Problem(404, 'Unknown project');
     return item;

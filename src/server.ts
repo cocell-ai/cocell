@@ -1,17 +1,20 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { createServer, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, reply, scope, type ProjectFile } from './management.ts';
 import type { Project as DriverProject } from './drivers/driver.ts';
 import { fileReader, token, validName } from './transport.ts';
+import { attachment, forwardPreview, serviceRoute } from './preview-http.ts';
+import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 
 interface Project {
   cwd: string;
   commands: string[];
   internal?: boolean;
   lifecycle?: DriverProject['lifecycle'];
-  capabilities?: { files: true };
+  capabilities?: { files?: true; ports?: true };
 }
 
 interface Device {
@@ -49,11 +52,13 @@ function parseProjects(raw: string) {
         (l.sandbox && (!validName(l.sandbox.box) || !validName(l.sandbox.volumeId))))
     )
       return;
+    const files = item.capabilities?.files === true ? true : undefined;
+    const ports = item.capabilities?.ports === true ? true : undefined;
     projects.set(item.name, {
       cwd: item.cwd,
       commands: item.commands,
       internal: item.internal === true || undefined,
-      ...(item.capabilities?.files === true && { capabilities: { files: true } }),
+      ...(files || ports ? { capabilities: { files, ports } } : {}),
       ...(l && {
         lifecycle: {
           status: l.status,
@@ -67,32 +72,29 @@ function parseProjects(raw: string) {
   return projects;
 }
 
-type FileRead = {
+type ProjectStream = {
   device: Device;
   actor: string | null;
   project: string;
   cwd: string;
-  reader: string;
+  permits(project: Project): boolean;
   cancel(error: Problem): void;
 };
 
 function availableReader(name: string, project: Project) {
-  const status = project.lifecycle?.status;
-  if (
-    !project.internal &&
-    project.capabilities?.files &&
-    (!status || status === 'active' || status === 'completed')
-  )
+  if (previewAvailable(project) && project.capabilities?.files)
     return fileReader(name, project.commands);
 }
 
+function previewAvailable(project: Project) {
+  const status = project.lifecycle?.status;
+  return !project.internal && (!status || status === 'active' || status === 'completed');
+}
+
 function downloadHeaders(res: ServerResponse, path: string) {
-  const name = encodeURIComponent(path.split('/').at(-1)!).replace(/[!'()*]/g, (character) =>
-    '%' + character.charCodeAt(0).toString(16).toUpperCase(),
-  );
   res.writeHead(200, {
     'content-type': 'application/octet-stream',
-    'content-disposition': "attachment; filename*=UTF-8''" + name,
+    'content-disposition': attachment(path),
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
   });
@@ -116,9 +118,8 @@ export async function serve() {
 export function listen(store: Store, web: string, port: number) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
-  const registering = new Set<string>();
   const streams = connectorStreams();
-  const fileReads = new Set<FileRead>();
+  const projectStreams = new Set<ProjectStream>();
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
   const identities = new WeakMap<WebSocket, Identity>();
   const connectors = new WeakSet<WebSocket>();
@@ -130,20 +131,33 @@ export function listen(store: Store, web: string, port: number) {
     if (version !== generation || writing)
       throw new Problem(409, 'Device credentials changing, retry');
   }
+  function onlineProjects(scopeId: string | null) {
+    const items = [];
+    for (const [device, entry] of devices) {
+      if (scopeId && device !== scopeId) continue;
+      for (const [project, { internal, ...details }] of entry.projects) {
+        if (!internal) items.push({ device, project, ...details });
+      }
+    }
+    return items;
+  }
   const http = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
     try {
       const version = generation;
-      const actor = await authenticate(req);
+      const route = serviceRoute(req.url!);
+      const actor = await authenticate(req, !!route);
       guard(version);
+      if (route) return await projectService(route, req, res, actor);
       const result = await management(req, res, store, actor, {
         online: (id) => devices.has(id),
+        projects: onlineProjects,
         async change(id, change) {
           guard(version);
           writing = true;
           try {
             const row = await store.change(id, change);
             if (row && change.action !== 'create') {
-              for (const read of fileReads) {
+              for (const read of projectStreams) {
                 if (read.actor === id) read.cancel(new Problem(403, 'Device credentials changed'));
               }
               for (const socket of server.clients) {
@@ -164,7 +178,7 @@ export function listen(store: Store, web: string, port: number) {
         },
         file(id, name, file, response) {
           guard(version);
-          return projectFile(id, name, file, response, actor);
+          return projectFile(id, name, file, response, actor, req);
         },
       });
       if (!res.writableEnded && !res.destroyed) reply(res, 200, result);
@@ -180,6 +194,13 @@ export function listen(store: Store, web: string, port: number) {
     stream.on('error', () => stream.destroy());
     try {
       const version = generation;
+      const service = serviceRoute(req.url!);
+      if (service) {
+        const actor = await authenticate(req, true);
+        guard(version);
+        clearTimeout(timer);
+        return await projectService(service, req, stream, actor, head);
+      }
       // Preserve /open for connectors with an older CLI.
       if (req.url?.startsWith('/v1/exec/')) req.url = '/open/' + req.url.slice('/v1/exec/'.length);
       const parts = req.url!.slice(1).split('/');
@@ -208,25 +229,112 @@ export function listen(store: Store, web: string, port: number) {
     }
   });
 
+  function projectService(
+    route: NonNullable<ReturnType<typeof serviceRoute>>,
+    req: IncomingMessage,
+    out: ServerResponse | Duplex,
+    actor: Identity,
+    head?: Buffer,
+  ) {
+    const { device: id, project: name, port, path } = route;
+    if (scope(actor) && actor.id !== id) throw new Problem(403, 'Outside device scope');
+    const device = devices.get(id);
+    if (!device) throw new Problem(409, 'Device offline');
+    const project = device.projects.get(name);
+    if (!project || project.internal) throw new Problem(404, 'Unknown project');
+    function permits(p: Project) {
+      return previewAvailable(p) && p.capabilities?.ports === true;
+    }
+    if (!permits(project)) throw new Problem(409, 'Project port unavailable');
+    if (head && req.headers.upgrade?.toLowerCase() !== 'websocket') throw new Problem(400, 'Expected WebSocket upgrade');
+    return openHttpPreview(device, name, {
+      project, actor, permits, req, out, head,
+      operation: { preview: 'service', port },
+      input: { method: req.method!, path, headers: previewHeaders(req.headers, !!head), upgrade: head ? true : undefined },
+    });
+  }
+
+  function openHttpPreview(
+    device: Device,
+    name: string,
+    { project, actor, permits, req, out, operation, input, head, download }: {
+      project: Project;
+      actor: Identity;
+      permits(project: Project): boolean;
+      req: IncomingMessage;
+      out: ServerResponse | Duplex;
+      operation: { preview: 'service'; port: number } | { preview: 'file'; download: boolean };
+      input: PreviewRequest;
+      head?: Buffer;
+      download?: string;
+    },
+  ) {
+    if (out.destroyed) return Promise.resolve();
+    if (!('writeHead' in out)) out.pause();
+    return new Promise<void>((resolve, reject) => {
+      const read = { device, actor: actor.id, project: name, cwd: project.cwd, permits, cancel: finish };
+      let stop: (() => boolean) | undefined;
+      function finish(error?: Problem) {
+        if (!projectStreams.delete(read)) return;
+        const started = stop?.();
+        close();
+        if (!error || out.destroyed) resolve();
+        else if (started) {
+          out.destroy();
+          resolve();
+        } else reject(error);
+      }
+      projectStreams.add(read);
+      const close = streams.open(device.socket, { project: name, cwd: project.cwd, ...operation }, {
+        caller: out,
+        timeout: 10000,
+        attachOnly: true,
+        ended(reason) {
+          finish(new Problem(reason === 'timeout' ? 504 : 502, 'Project service connection closed'));
+        },
+        attach(channel) {
+          stop = forwardPreview(channel, req, out, input, finish, head, download);
+        },
+      });
+    });
+  }
+
   function projectFile(
     id: string,
     name: string,
     file: ProjectFile,
     res: ServerResponse,
     actor: Identity,
+    req: IncomingMessage,
   ) {
     const device = devices.get(id);
     if (!device) throw new Problem(409, 'Device offline');
     const project = device.projects.get(name);
     if (!project || project.internal) throw new Problem(404, 'Unknown project');
     const reader = availableReader(name, project);
-    if (!reader) throw new Problem(409, 'Project file access unavailable');
+    if (!reader) {
+      const permits = (p: Project) => previewAvailable(p) && p.capabilities?.files === true && !availableReader(name, p);
+      if (!permits(project)) throw new Problem(409, 'Project file access unavailable');
+      const headers = Object.fromEntries(
+        ['range', 'if-range', 'if-match', 'if-unmodified-since', 'if-none-match', 'if-modified-since']
+          .filter((key) => req.headers[key] !== undefined).map((key) => [key, req.headers[key]]),
+      );
+      return openHttpPreview(device, name, {
+        project, actor, permits, req, out: res,
+        operation: { preview: 'file', download: file.download },
+        input: { method: 'GET', path: file.path, headers },
+        download: file.download ? file.path : undefined,
+      });
+    }
     if (reader === 'cocell-admin-read' && actor.role !== 'admin')
       throw new Problem(403, 'Admin required');
     if (res.destroyed) return Promise.resolve();
 
     return new Promise<void>((resolve, reject) => {
-      const read = { device, actor: actor.id, project: name, cwd: project.cwd, reader, cancel: finish };
+      const read = {
+        device, actor: actor.id, project: name, cwd: project.cwd, cancel: finish,
+        permits: (p: Project) => availableReader(name, p) === reader,
+      };
       const chunks: Buffer[] = [];
       let size = 0;
       let stderr = 0;
@@ -235,13 +343,13 @@ export function listen(store: Store, web: string, port: number) {
         channel?.resume();
       }
       function finish(error?: Problem) {
-        if (!fileReads.delete(read)) return;
+        if (!projectStreams.delete(read)) return;
         res.off('drain', resume);
         close();
         if (error) reject(error);
         else resolve();
       }
-      fileReads.add(read);
+      projectStreams.add(read);
       const request = { project: name, name: reader, file: true, cwd: project.cwd };
       const close = streams.open(device.socket, request, {
         caller: res,
@@ -256,7 +364,7 @@ export function listen(store: Store, web: string, port: number) {
         attach(socket) {
           channel = socket;
           function output(raw: RawData, binary: boolean) {
-            if (!fileReads.has(read)) return;
+            if (!projectStreams.has(read)) return;
             if (binary) {
               const data = raw as Buffer;
               if (data[0] === 2) {
@@ -388,12 +496,7 @@ export function listen(store: Store, web: string, port: number) {
     const [, route, id, target, name] = req.url!.split('/');
     const actor = identities.get(socket)!;
     if (route === 'list') {
-      const items = Array.from(devices, ([device, host]) =>
-        Array.from(host.projects, ([project, info]) => ({ device, project, ...info })),
-      )
-        .flat()
-        .filter((p) => !p.internal && (!scope(actor) || actor.id === p.device));
-      socket.send(JSON.stringify(items));
+      socket.send(JSON.stringify(onlineProjects(scope(actor))));
       return socket.close();
     }
     if (route === 'register') {
@@ -402,45 +505,26 @@ export function listen(store: Store, web: string, port: number) {
       socket.once('close', () => {
         clearTimeout(timer);
         streams.disconnect(socket);
-        if (active) {
-          registering.delete(id);
-          if (devices.get(id) === active) devices.delete(id);
-        }
+        if (active && devices.get(id) === active) devices.delete(id);
       });
-      let publishing = Promise.resolve();
       socket.on('message', (raw, binary) => {
+        if (socket.readyState !== WebSocket.OPEN) return;
         const projects = !binary && parseProjects(raw.toString());
-        if (!projects || (!active && registering.has(id)))
+        if (!projects || (!active && devices.has(id)))
           return socket.close(1008, 'Invalid projects or duplicate device');
         if (!active) {
           active = { socket, projects };
-          registering.add(id);
+          devices.set(id, active);
+          clearTimeout(timer);
+          void store.seen([id]).catch(() => console.error('Device heartbeat persistence failed'));
         }
-        socket.pause();
-        publishing = publishing
-          .then(async () => {
-            if (socket.readyState !== WebSocket.OPEN) return;
-            await store.publish(id, new Map([...projects].filter(([, p]) => !p.internal)));
-            if (socket.readyState !== WebSocket.OPEN) return;
-            active!.projects = projects;
-            devices.set(id, active!);
-            for (const read of fileReads) {
-              if (read.device !== active) continue;
-              const project = projects.get(read.project);
-              if (
-                !project ||
-                project.cwd !== read.cwd ||
-                availableReader(read.project, project) !== read.reader
-              )
-                read.cancel(new Problem(409, 'Project file access unavailable'));
-            }
-            clearTimeout(timer);
-            socket.resume();
-          })
-          .catch(() => {
-            console.error('Project snapshot persistence failed');
-            socket.terminate();
-          });
+        active.projects = projects;
+        for (const read of projectStreams) {
+          if (read.device !== active) continue;
+          const project = projects.get(read.project);
+          if (!project || project.cwd !== read.cwd || !read.permits(project))
+            read.cancel(new Problem(409, 'Project unavailable'));
+        }
       });
       return;
     }

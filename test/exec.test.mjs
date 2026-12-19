@@ -25,7 +25,6 @@ async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'cocell-'));
   // Exercise the real HTTP, WebSocket and CLI paths without writing to a shared database.
   const devices = new Map();
-  const snapshots = new Map();
   const store = {
     async authenticate(hash) {
       for (const [id, d] of devices) if (d.hash === hash) return { id, role: d.role };
@@ -42,16 +41,6 @@ async function fixture(t) {
       const hash = change.action === 'revoke' ? null : (change.hash ?? previous.hash);
       devices.set(id, { id, role, hash });
       return { id, role };
-    },
-    async projects(scope) {
-      return [...snapshots].flatMap(([device, projects]) =>
-        scope && device !== scope
-          ? []
-          : [...projects].map(([project, details]) => ({ device, project, details })),
-      );
-    },
-    async publish(id, projects) {
-      snapshots.set(id, projects);
     },
     async seen() {},
     async close() {},
@@ -202,7 +191,8 @@ test(
     await manage('revoke', 'dev');
     await eventually(async () => (await listed()) === 0);
     assert.equal(await updated.done, 1);
-    assert.equal(JSON.parse((await run('list', '--all')).stdout)[0].online, false);
+    assert.deepEqual(JSON.parse((await run('list')).stdout), []);
+    assert.equal(JSON.parse((await run('device', 'list')).stdout)[0].online, false);
     assert.equal(await start(['whoami'], { COCELL_DEVICE_TOKEN: next }).done, 1);
   },
 );

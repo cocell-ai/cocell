@@ -88,7 +88,7 @@ export interface ProjectInfo {
   commands: string[];
   online: boolean;
   lifecycle?: ProjectLifecycle;
-  capabilities?: { files: true };
+  capabilities?: { files?: true; ports?: true };
 }
 export type ProjectChange = 'create' | 'complete' | 'archive' | 'restore';
 export interface FileEntry {
