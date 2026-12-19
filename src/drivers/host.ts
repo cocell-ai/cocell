@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { constants } from 'node:os';
+import { constants, homedir } from 'node:os';
 import type { Readable } from 'node:stream';
 import { validName } from '../transport.ts';
 import { commands, DriverError, type Driver, type IO, type Project } from './driver.ts';
@@ -38,7 +38,8 @@ export function hostProjects(items: unknown) {
   return [...projects.values()];
 }
 
-const exec: Driver['exec'] = async ({ cwd }, path, args, io) => {
+const exec: Driver['exec'] = async (project, path, args, io) => {
+  const cwd = project?.cwd ?? homedir();
   const env = { ...process.env };
   delete env.COCELL_WEB_TOKEN;
   delete env.COCELL_DATABASE_URL;

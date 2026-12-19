@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, writeFileSync } from 'node:fs';
 import { listen } from '../dist/server.js';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -22,7 +22,7 @@ async function eventually(check) {
     await delay(50);
   }
 }
-async function fixture(t) {
+async function fixture(t, previousDevice) {
   const dir = mkdtempSync(join(tmpdir(), 'cocell-'));
   const workspace = join(dir, 'workspace');
   mkdirSync(workspace);
@@ -62,6 +62,11 @@ async function fixture(t) {
     COCELL_WEB_TOKEN: web,
   };
   const opts = { cwd: workspace, env, timeout: 8000 };
+  if (previousDevice) {
+    const config = join(env.XDG_CONFIG_HOME, 'cocell');
+    mkdirSync(config, { mode: 0o700, recursive: true });
+    writeFileSync(join(config, 'local-device.json'), JSON.stringify(previousDevice), { mode: 0o600 });
+  }
   const run = (...args) => exec(process.execPath, [cli, ...args], opts);
   const manage = (...args) => run('device', ...args);
   const children = new Set();
@@ -104,7 +109,7 @@ async function fixture(t) {
     }
   });
   function connect(secret) {
-    const p = start(['connect', '--device', 'dev', '--token', '-']);
+    const p = start(['connect', '--token', '-']);
     p.stdin.end(secret);
     return p;
   }
@@ -117,7 +122,7 @@ test(
   { timeout: 30000 },
   async (t) => {
     const { run, start, manage, connect, issue, login, connector, listed, env, key, dir, workspace } =
-      await fixture(t);
+      await fixture(t, { device: 'dev', url: 'ws://127.0.0.1:1' });
     await run(
       'project',
       'add',

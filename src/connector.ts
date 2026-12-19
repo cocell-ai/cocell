@@ -1,14 +1,17 @@
 import { lifecycle, type ProjectStorageFactory } from './projects.ts';
-import { hostFileFrame, readConnectorRequest, readPreviewFrame } from './connector-request.ts';
-import { saveLocalDevice } from './config.ts';
+import { readConnectorRequest, readPreviewFrame } from './connector-request.ts';
+import { deviceIdentity, savedRegistration, waitForDeviceIdentity } from './daemon-config.ts';
+import { pairConnector } from './pair-connector.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
-import { dial, fileReader, token, validName, type RemoteConnection } from './transport.ts';
+import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
+import { deviceFileCapabilities, registeredFileReader, streamHostProjectFile } from './device-files.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { deviceCommand, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 import { proxyPreview } from './preview-stream.ts';
 import { performProjectOperation } from './project-operation.ts';
+import { Problem } from './management.ts';
 
 function terminalSize(value: unknown): TerminalSize {
   const { cols, rows } = value as TerminalSize;
@@ -20,7 +23,7 @@ function terminalSize(value: unknown): TerminalSize {
 export async function launchExec(
   socket: WebSocket,
   driver: Driver,
-  project: Project,
+  project: Project | undefined,
   path: string,
   raw: string,
 ) {
@@ -104,7 +107,6 @@ export async function launchExec(
 
 export async function connect(file: string, mode = 'host') {
   if (!['host', 'cellbox'].includes(mode)) throw new Error('Expected host or cellbox driver');
-  const credential = token('COCELL_DEVICE_TOKEN');
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
     let config;
@@ -117,25 +119,39 @@ export async function connect(file: string, mode = 'host') {
     return config;
   }
   const config = readConfig();
-  if (!validName(config?.device)) throw new Error('Expected device name');
-  const device = config.device;
-  const initial = hostProjects(config.projects);
+  if (config.previewPorts !== undefined && typeof config.previewPorts !== 'boolean')
+    throw Error('Expected previewPorts to be a boolean');
+  const env = process.env;
+  const saved = env.COCELL_DEVICE_TOKEN === undefined ? savedRegistration()?.connection : undefined;
+  const url = connectionUrl('/', env.COCELL_URL ?? saved?.url).origin;
+  if (saved && (url !== saved.url || env.COCELL_CLIENT_CERT || env.COCELL_CLIENT_KEY))
+    throw Error('Supply a device token when overriding saved connection settings');
+  const connection = saved ?? (env.COCELL_DEVICE_TOKEN === undefined && env.COCELL_URL
+    ? await pairConnector(url, env.COCELL_CLIENT_CERT, env.COCELL_CLIENT_KEY, config.previewPorts, config.device)
+    : {
+        url, credential: token('COCELL_DEVICE_TOKEN'),
+        cert: env.COCELL_CLIENT_CERT, key: env.COCELL_CLIENT_KEY,
+      });
+  env.COCELL_URL = connection.url;
+  if (connection.cert) env.COCELL_CLIENT_CERT = connection.cert;
+  if (connection.key) env.COCELL_CLIENT_KEY = connection.key;
+  const device = await (saved ? waitForDeviceIdentity : deviceIdentity)(connection);
+  function projects(config: { device?: string; projects: unknown }) {
+    if (config.device !== undefined && config.device !== device)
+      throw new DriverError('Project configuration does not match the authenticated device');
+    return hostProjects(config.projects);
+  }
+  const initial = projects(config);
   const reload = typeof file === 'string' && statSync(file).isFile();
   const load = () => {
     if (!reload) return initial;
-    const next = readConfig();
-    if (next.device !== device) throw new Error('Restart to change device name');
-    return hostProjects(next.projects);
+    return projects(readConfig());
   };
   if (mode === 'cellbox') {
     const { cellbox } = await import('./drivers/cellbox.ts');
-    return runConnector(device, credential, cellbox(device, file, load));
+    return runConnector(device, connection.credential, cellbox(device, file, load));
   }
-  if (config.previewPorts !== undefined && typeof config.previewPorts !== 'boolean')
-    throw Error('Expected previewPorts to be a boolean');
-  return runConnector(device, credential, host(load, config.previewPorts), {
-    onRegistrationSent: (origin) => saveLocalDevice(device, origin),
-  });
+  return runConnector(device, connection.credential, host(load, config.previewPorts));
 }
 
 export async function runConnector(
@@ -144,46 +160,26 @@ export async function runConnector(
   driver: Driver & { projectStorage?: ProjectStorageFactory },
   {
     interval = 1000,
-    onRegistrationSent,
     connection: remote,
-  }: { interval?: number; onRegistrationSent?: (origin: string) => void; connection?: RemoteConnection } = {},
+  }: { interval?: number; connection?: RemoteConnection } = {},
 ) {
   // The daemon owns the driver and its lifecycle store when it embeds a connection.
   const dir = remote ? undefined : process.env.COCELL_PROJECT_DIR;
-  const localFiles = driver.localFiles;
   const preview = driver.preview;
-  // Optional operator-supplied Host registration, independent of project templates.
-  const spec = remote ? undefined : process.env.COCELL_FIXED_PROJECT;
-  const project = spec ? hostProjects([JSON.parse(spec)])[0] : undefined;
-  if (project) {
-    project.localFiles = true;
-    const base = driver;
-    let conflict = false;
-    driver = {
-      ...base,
-      async list() {
-        const items = await base.list();
-        const duplicate = items.some((p) => p.name === project.name || p.cwd === project.cwd);
-        if (duplicate && !conflict) console.error('Fixed project skipped: registration conflict');
-        conflict = duplicate;
-        return duplicate ? items : [...items, project];
-      },
-    };
-  }
-  const managed = dir ? await lifecycle(device, driver, dir, project?.name, driver.projectStorage) : undefined;
+  const managed = dir ? await lifecycle(device, driver, dir, driver.projectStorage) : undefined;
   if (managed) driver = managed;
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
   let delay = 500;
-  function registeredReader(item: Project) {
-    if (localFiles || item.localFiles)
-      return fileReader(item.name, [...item.commands.keys()]);
-  }
   function register() {
     const connection = dial('/register/' + device, credential, remote);
     control = connection;
     let projects = new Map<string, Project>();
+    const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
+    const hostReads = new Map<WebSocket, {
+      project: Project; reader: string; controller: AbortController;
+    }>();
     let refresh: NodeJS.Timeout;
     let last = '';
     async function publish() {
@@ -191,29 +187,31 @@ export async function runConnector(
         const items = await driver.list();
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
+        for (const [socket, { command, path }] of deviceExecs) {
+          if (deviceCommand(items, command) !== path) socket.close(1008, 'Device command changed');
+        }
+        for (const { project, reader, controller } of hostReads.values()) {
+          const current = projects.get(project.name);
+          const latest = current && registeredFileReader(driver, current);
+          const status = current?.lifecycle?.status;
+          if (current?.cwd !== project.cwd || latest !== reader ||
+              (status && status !== 'active' && status !== 'completed'))
+            controller.abort(new Problem(409, 'Project unavailable'));
+        }
         const registration = JSON.stringify(
           items.map((item) => {
-            const files = (registeredReader(item) || preview?.file?.(item, '', false)) ? true : undefined;
+            const files = deviceFileCapabilities(driver, item);
             const ports = preview?.ports(item);
             return {
               name: item.name,
               cwd: item.cwd,
               commands: [...item.commands.keys()],
               lifecycle: item.lifecycle,
-              capabilities: files || ports ? { files, ports } : undefined,
+              capabilities: files || ports ? { ...files, ports } : undefined,
             };
           }),
         );
-        if (last !== registration)
-          connection.send(registration, (error) => {
-            if (error || !onRegistrationSent || connection.readyState !== WebSocket.OPEN) return;
-            try {
-              onRegistrationSent(new URL(connection.url).origin);
-              onRegistrationSent = undefined;
-            } catch {
-              console.error('Could not save the local Host Connector identity');
-            }
-          });
+        if (last !== registration) connection.send(registration);
         last = registration;
       } catch (error) {
         if (connection.readyState !== WebSocket.OPEN) return;
@@ -244,7 +242,10 @@ export async function runConnector(
       if (!request) return connection.terminate();
       const socket = dial('/attach/' + device + '/' + request.ticket, credential, remote);
       sessions.add(socket);
-      socket.once('close', () => sessions.delete(socket));
+      socket.once('close', () => {
+        sessions.delete(socket);
+        deviceExecs.delete(socket);
+      });
       socket.once('message', (data, binary) => {
         if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
         if (binary) return socket.close(1008, 'Invalid request payload');
@@ -254,6 +255,12 @@ export async function runConnector(
           return socket.send(JSON.stringify(performProjectOperation(driver, { project: request.project, action: request.action })));
         }
         if (request.kind === 'exec') {
+          if (request.project === deviceExecTarget) {
+            const path = deviceCommand(projects.values(), request.command);
+            if (!path) return socket.close(1008, 'Device command unavailable or mapped to different paths');
+            deviceExecs.set(socket, { command: request.command, path });
+            return void launchExec(socket, driver, undefined, path, text);
+          }
           const project = projects.get(request.project);
           if (!project) return socket.close(1008, 'Project unavailable');
           const command = project.commands.get(request.command) ?? request.command;
@@ -263,14 +270,17 @@ export async function runConnector(
         const status = current?.lifecycle?.status;
         if (!current || current.cwd !== request.cwd || (status && status !== 'active' && status !== 'completed'))
           return socket.close(1008, 'Project unavailable');
-        if (request.kind === 'hostFile') {
-          if (registeredReader(current) !== request.reader)
-            return socket.close(1008, 'Project unavailable');
-          if (text !== hostFileFrame(request)) return socket.close(1008, 'Invalid file request');
-          return void launchExec(socket, driver, current, current.commands.get(request.reader)!, text);
-        }
         const input = readPreviewFrame(text, request);
         if (!input) return socket.close(1008, 'Invalid preview request');
+        if (request.kind === 'file') {
+          const reader = registeredFileReader(driver, current);
+          if (reader) {
+            const controller = new AbortController();
+            hostReads.set(socket, { project: current, reader, controller });
+            void streamHostProjectFile(socket, driver, current, request, controller).finally(() => hostReads.delete(socket));
+            return;
+          }
+        }
         try {
           const target = request.kind === 'service'
             ? preview?.service(current, request.port, request.path)

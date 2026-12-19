@@ -3,6 +3,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -16,7 +17,6 @@ import { parseEnv } from 'node:util';
 
 export const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell');
 export const deviceFile = join(configDir, 'device.json');
-const localDeviceFile = join(configDir, 'local-device.json');
 
 export function readPrivate(file: string) {
   let fd;
@@ -46,18 +46,6 @@ export function clientSettings() {
   return values;
 }
 
-export function savedLocalDevice({ legacy = true } = {}) {
-  const contents = readPrivate(localDeviceFile) ?? (legacy ? readPrivate(deviceFile) : undefined);
-  if (contents !== undefined) {
-    try {
-      const { device, url } = JSON.parse(contents);
-      return { device, url };
-    } catch {
-      throw Error('Invalid saved Host Connector identity');
-    }
-  }
-}
-
 export function writePrivate(file: string, contents: string) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + '.' + randomUUID();
@@ -73,6 +61,13 @@ export function writePrivate(file: string, contents: string) {
   }
 }
 
-export function saveLocalDevice(device: string, url: string) {
-  writePrivate(localDeviceFile, JSON.stringify({ device, url }) + '\n');
+export function createPrivate(file: string, contents: string) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + '.' + randomUUID();
+  try {
+    writeFileSync(temp, contents, { flag: 'wx', mode: 0o600, flush: true });
+    linkSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }

@@ -6,7 +6,7 @@ import { loadClientConfig } from './client.ts';
 import { centerPreviewTarget, proxyDaemonService } from './daemon-preview.ts';
 import { Problem } from './management.ts';
 import { validPort, validServicePath } from './preview-stream.ts';
-export { openExec } from './client.ts';
+export { openDeviceExec, openExec } from './client.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -113,7 +113,6 @@ export interface ProjectLifecycle {
   status: 'active' | 'completed' | 'archived' | 'pending' | 'failed';
   managed: boolean;
   completedAt: number | null;
-  sandbox?: { box: string; volumeId: string; remote: true };
 }
 export interface ProjectInfo {
   device: string;

@@ -3,22 +3,22 @@ import {
   accessSync,
   constants,
   existsSync,
-  linkSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   realpathSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { daemonApi } from './api.ts';
-import { configDir, deviceFile, clientSettings, readPrivate, saveLocalDevice, writePrivate } from './config.ts';
+import { configDir, createPrivate, deviceFile, clientSettings, readPrivate, writePrivate } from './config.ts';
+import { deviceIdentity, serverOrigin, waitForDeviceIdentity } from './daemon-config.ts';
+import { pairConnector } from './pair-connector.ts';
 import { runConnector } from './connector.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { connectionOptions, validName, validToken } from './transport.ts';
+import { validName, validToken } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
 
@@ -29,17 +29,6 @@ function readJSON(file: string) {
     return JSON.parse(contents);
   } catch {
     throw new Error('Invalid JSON in ' + file);
-  }
-}
-
-export function createPrivate(file: string, data: string) {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = file + '.' + process.pid + '.tmp';
-  writeFileSync(temp, data, { mode: 0o600, flag: 'wx' });
-  try {
-    linkSync(temp, file);
-  } finally {
-    unlinkSync(temp);
   }
 }
 
@@ -190,13 +179,14 @@ export function backgroundDaemon(args: string[], prepare: () => boolean) {
   return userService('cocelld.service', 'CoCell daemon', serviceCommand('cocelld', args), prepare);
 }
 
-function background(settings: object, previewPorts: boolean | undefined) {
+function background(settings: { token: string; url: string; cert?: string; key?: string }, previewPorts: boolean | undefined) {
   return userService(service, 'CoCell Host Connector', serviceCommand(), () => {
     const saved = readJSON(deviceFile);
     if (saved === undefined) {
       createPrivate(deviceFile, JSON.stringify({ ...settings, previewPorts }, null, 2) + '\n');
     } else {
-      const { previewPorts: previousPreview, ...connection } = saved;
+      const { previewPorts: previousPreview, token, url, cert, key } = saved;
+      const connection = { token, url, cert, key };
       if (JSON.stringify(connection) !== JSON.stringify(settings))
         throw new Error(
           'Device settings already exist. Update ' + deviceFile + ' and restart the service.',
@@ -210,12 +200,11 @@ function background(settings: object, previewPorts: boolean | undefined) {
   });
 }
 
-export function device(args: string[]) {
+export async function device(args: string[]) {
   const { values } = parseArgs({
     args,
     allowNegative: true,
     options: {
-      device: { type: 'string' },
       token: { type: 'string' },
       server: { type: 'string' },
       background: { type: 'boolean' },
@@ -223,6 +212,7 @@ export function device(args: string[]) {
     },
   });
   const env = process.env;
+  const configuredServer = values.server ?? env.COCELL_URL;
   const supplied =
     values.token === '-'
       ? readFileSync(0, 'utf8').trim()
@@ -230,39 +220,28 @@ export function device(args: string[]) {
   const saved = supplied === undefined ? readJSON(deviceFile) : undefined;
   if (
     saved &&
-    (values.device ||
-      values.server ||
-      env.COCELL_URL ||
+    ((configuredServer && serverOrigin(configuredServer) !== serverOrigin(saved.url)) ||
       env.COCELL_CLIENT_CERT ||
       env.COCELL_CLIENT_KEY)
   )
     throw new Error('Supply a device token when overriding saved connection settings');
   const client = !saved && !values.server && !env.COCELL_URL ? clientSettings() : undefined;
-  const token = supplied ?? saved?.token ?? client?.COCELL_DEVICE_TOKEN;
-  const device =
-    values.device ??
-    saved?.device ??
-    (supplied === undefined ? client?.COCELL_DEVICE_ID : undefined) ??
-    'local';
-  if (!validName(device) || !validToken(token))
-    throw new Error('Expected a device name and token. Use connect --device NAME --token -');
-  const url =
-    values.server ?? env.COCELL_URL ?? saved?.url ?? client?.COCELL_URL ?? 'ws://127.0.0.1:7310';
-  if (
-    typeof url !== 'string' ||
-    !URL.canParse(url) ||
-    new URL(url).origin !== url.replace(/\/$/, '')
-  )
-    throw new Error('Expected a ws:// or wss:// server origin');
+  let token = supplied ?? saved?.token ?? client?.COCELL_DEVICE_TOKEN;
+  const url = serverOrigin(values.server ?? env.COCELL_URL ?? saved?.url ?? client?.COCELL_URL ?? 'ws://127.0.0.1:7310');
   const cert = env.COCELL_CLIENT_CERT ?? saved?.cert ?? client?.COCELL_CLIENT_CERT;
   const key = env.COCELL_CLIENT_KEY ?? saved?.key ?? client?.COCELL_CLIENT_KEY;
   env.COCELL_URL = url;
   if (cert) env.COCELL_CLIENT_CERT = resolve(cert);
   if (key) env.COCELL_CLIENT_KEY = resolve(key);
-  connectionOptions('/');
+  if (token === undefined && configuredServer)
+    token = (await pairConnector(url, env.COCELL_CLIENT_CERT, env.COCELL_CLIENT_KEY, values['preview-ports'])).credential;
+  if (!validToken(token)) throw new Error('Expected a device token or a Server URL for pairing');
+  const resolveDevice = saved && !values.background ? waitForDeviceIdentity : deviceIdentity;
+  const device = await resolveDevice({
+    url, credential: token, cert: env.COCELL_CLIENT_CERT, key: env.COCELL_CLIENT_KEY,
+  });
   if (values.background)
     return background({
-      device,
       token,
       url,
       cert: env.COCELL_CLIENT_CERT,
@@ -270,7 +249,5 @@ export function device(args: string[]) {
     }, values['preview-ports']);
   env.COCELL_DEVICE_TOKEN = token;
   const previewPorts = values['preview-ports'] ?? (saved?.previewPorts !== false);
-  return runConnector(device, token, host(managedProjects(), previewPorts), {
-    onRegistrationSent: (origin) => saveLocalDevice(device, origin),
-  });
+  return runConnector(device, token, host(managedProjects(), previewPorts));
 }

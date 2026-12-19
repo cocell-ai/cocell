@@ -103,7 +103,7 @@ export async function manageProjects(
       paths.length > 1 ||
       !validProjectFilePath(path, download)
     )
-      throw new Problem(400, 'Expected a relative project path');
+      throw new Problem(400, 'Invalid project file path');
     return ops.file(id, name, { path, download }, res);
   }
   if (queryAt >= 0) throw missing;
@@ -164,6 +164,7 @@ export async function management(
   const body = await input(req);
   const device = create ? body.id : id;
   if (!validName(device)) throw new Problem(400, 'Invalid device ID');
+  if (create && device === 'local') throw new Problem(400, 'local is reserved for the local daemon');
   const role = create && body.role === undefined ? 'normal' : body.role;
   if ((create || update) && role !== 'normal' && role !== 'admin')
     throw new Problem(400, 'Expected normal or admin');

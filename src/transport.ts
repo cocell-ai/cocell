@@ -4,15 +4,12 @@ import WebSocket, { type RawData } from 'ws';
 export const validName = (value: unknown): value is string =>
   typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) && value !== '.' && value !== '..';
 
+export const deviceExecTarget = '@device';
+export const validExecTarget = (value: unknown): value is string =>
+  value === deviceExecTarget || validName(value);
+
 export const validToken = (value: unknown): value is string =>
   typeof value === 'string' && /^[!-~]+$/.test(value);
-
-export type FileReader = 'cocell-read' | 'cocell-admin-read';
-
-export function fileReader(project: string, commands: string[]): FileReader | undefined {
-  if (project === 'admin' && commands.includes('cocell-admin-read')) return 'cocell-admin-read';
-  if (commands.includes('cocell-read')) return 'cocell-read';
-}
 
 export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_WEB_TOKEN') {
   const value = process.env[key];

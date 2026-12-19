@@ -1,9 +1,7 @@
-import type { ProjectChange } from './api.ts';
-import type { Driver, Project } from './drivers/driver.ts';
-import { validName } from './transport.ts';
+import type { ProjectChange, ProjectLifecycle } from './api.ts';
+import type { Driver } from './drivers/driver.ts';
 
 export type ProjectOperation = { project: string; action: ProjectChange };
-export type ProjectLifecycle = NonNullable<Project['lifecycle']>;
 export type ProjectResult =
   | { ok: true; lifecycle: ProjectLifecycle }
   | { ok: false; error: 'unavailable' | 'conflict' };
@@ -30,9 +28,7 @@ export function readProjectResult(text: string): ProjectResult | undefined {
     if (value?.ok === true && l &&
         ['active', 'completed', 'archived', 'pending', 'failed'].includes(l.status) &&
         typeof l.managed === 'boolean' &&
-        (l.completedAt === null || Number.isSafeInteger(l.completedAt)) &&
-        (l.sandbox === undefined || (validName(l.sandbox?.box) && validName(l.sandbox?.volumeId) &&
-          l.sandbox.remote === true)))
-      return value;
+        (l.completedAt === null || Number.isSafeInteger(l.completedAt)))
+      return { ok: true, lifecycle: { status: l.status, managed: l.managed, completedAt: l.completedAt } };
   } catch {}
 }
