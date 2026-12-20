@@ -1,99 +1,54 @@
 import { once } from 'node:events';
+import type { IncomingHttpHeaders } from 'node:http';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import type { Driver, Project } from './drivers/driver.ts';
 import { Problem, type ProjectFile } from './management.ts';
 import { sendBytes } from './preview-stream.ts';
-import { fileDownloadHeaders, relativeProjectFilePath, projectFileLimit, projectFileStderrLimit, projectFileTimeout,
+import { relativeProjectFilePath, validProjectFilePath, projectFileTimeout,
   type ProjectFileOutput } from './project-files.ts';
 
-export function registeredFileReader(driver: Driver, project: Project) {
-  if (driver.localFiles) return project.commands.get('cocell-read');
+export function hostFileReader(driver: Driver, project: Project) {
+  const status = project.lifecycle?.status;
+  if (!status || status === 'active' || status === 'completed') return driver.readFile;
 }
 
-export function deviceFileCapabilities(driver: Driver, project: Project): { files: true; fileTimeout?: number } | undefined {
-  if (registeredFileReader(driver, project)) return { files: true, fileTimeout: projectFileTimeout };
+export function deviceFileCapabilities(driver: Driver, project: Project): { files: true } | undefined {
+  if (hostFileReader(driver, project)) return { files: true };
   if (driver.preview?.file?.(project, '', false)) return { files: true };
 }
 
 export async function readHostProjectFile(driver: Driver, project: Project, file: ProjectFile,
-  out: ProjectFileOutput, signal: AbortSignal) {
-  const reader = registeredFileReader(driver, project);
-  const status = project.lifecycle?.status;
-  if (!reader || (status && status !== 'active' && status !== 'completed'))
-    throw new Problem(409, 'Project file access unavailable');
+  headers: IncomingHttpHeaders, out: ProjectFileOutput, signal: AbortSignal) {
+  const reader = hostFileReader(driver, project);
+  if (!reader) throw new Problem(409, 'Project file access unavailable');
+  if (!validProjectFilePath(file.path, file.download)) throw new Problem(400, 'Invalid project file path');
   const path = relativeProjectFilePath(file.path, project.cwd);
   if (path === undefined || (file.download && !path)) throw new Problem(404, 'File unavailable');
   signal.throwIfAborted();
-  const controller = new AbortController();
-  let failure: Problem | undefined;
-  const abort = () => controller.abort('SIGTERM');
-  function cancel() {
-    if (signal.reason instanceof Problem) failure ??= signal.reason;
-    abort();
-  }
-  signal.addEventListener('abort', cancel, { once: true });
-  const timer = setTimeout(() => {
-    failure ??= new Problem(504, 'File read timed out');
-    abort();
-  }, projectFileTimeout);
-  const stdin = new PassThrough();
-  stdin.end();
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let stderr = 0;
-  let started = false;
-  let running = true;
-  function start() {
-    if (!started) out.start(200, fileDownloadHeaders(file.path));
-    started = true;
-  }
+  const deadline = new AbortController();
+  const transfer = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(new Problem(504, 'File read timed out')), projectFileTimeout);
   try {
-    const code = await driver.exec(project, reader, [file.download ? 'read' : 'list', path || '.'], {
-      stdin, signal: controller.signal,
-      async output(fd, bytes) {
-        controller.signal.throwIfAborted();
-        if (fd === 2) {
-          if ((stderr += bytes.length) > projectFileStderrLimit)
-            throw new Problem(502, 'Invalid file response');
-          return;
-        }
-        if (!bytes.length) return;
-        if ((size += bytes.length) > projectFileLimit)
-          throw new Problem(413, 'File or directory exceeds limit');
-        if (file.download) {
-          start();
-          await out.write(bytes, controller.signal);
-        } else chunks.push(bytes);
+    await reader(project, path, file.download, headers, {
+      start(status, headers) {
+        clearTimeout(timer);
+        transfer.throwIfAborted();
+        out.start(status, headers);
       },
-    });
-    running = false;
-    controller.signal.throwIfAborted();
-    if (code === 3) throw new Problem(404, 'File unavailable');
-    if (code === 4) throw new Problem(413, 'File or directory exceeds limit');
-    if (code !== 0) throw new Problem(502, 'File read failed');
-    if (file.download) return start();
-    let entries;
-    try {
-      entries = JSON.parse(Buffer.concat(chunks, size).toString());
-    } catch {
-      throw new Problem(502, 'Invalid directory response');
-    }
-    if (!Array.isArray(entries)) throw new Problem(502, 'Invalid directory response');
-    out.start(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    await out.write(Buffer.from(JSON.stringify(entries)), controller.signal);
+      write: out.write,
+    }, transfer);
   } catch (error) {
-    if (running) abort();
-    throw failure ?? (error instanceof Problem ? error : new Problem(502, 'File read failed'));
+    if (transfer.reason instanceof Problem) throw transfer.reason;
+    throw error instanceof Problem ? error : new Problem(502, 'File read failed');
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener('abort', cancel);
-    stdin.destroy();
   }
 }
 
 export async function streamHostProjectFile(channel: WebSocket, driver: Driver, project: Project,
-  file: ProjectFile, controller: AbortController) {
+  file: ProjectFile, headers: IncomingHttpHeaders) {
+  const controller = new AbortController();
   const body = new PassThrough();
   let started = false;
   function disconnected() {
@@ -103,7 +58,7 @@ export async function streamHostProjectFile(channel: WebSocket, driver: Driver, 
   channel.once('close', disconnected);
   body.once('end', sendBytes(channel, body));
   try {
-    await readHostProjectFile(driver, project, file, {
+    await readHostProjectFile(driver, project, file, headers, {
       start(status, headers) {
         channel.send(JSON.stringify({ status, headers }));
         started = true;

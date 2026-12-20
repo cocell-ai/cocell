@@ -5,6 +5,7 @@ import { connectionOptions, token, validName, type RemoteConnection } from './tr
 import { loadClientConfig } from './client.ts';
 import { centerPreviewTarget, proxyDaemonService } from './daemon-preview.ts';
 import { Problem } from './management.ts';
+import { fileRequestHeaders } from './project-files.ts';
 import { validPort, validServicePath } from './preview-stream.ts';
 export { openDeviceExec, openExec } from './client.ts';
 
@@ -25,18 +26,21 @@ function requestApi(
   socketPath?: string,
   connection?: RemoteConnection,
   extraHeaders?: OutgoingHttpHeaders,
+  streamResponse = false,
 ) {
   const body = data ? JSON.stringify(data) : undefined;
-  const deadline = AbortSignal.timeout(timeout);
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new Problem(504, 'CoCell response timed out')), timeout).unref();
   const endpoint = '/v1/' + path;
   return new Promise<IncomingMessage>((resolve, reject) => {
-    const options = { method, signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+    const options = { method, signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal };
     const headers = {
       'Content-Type': 'application/json',
       ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }),
       ...extraHeaders,
     };
     function response(res: IncomingMessage) {
+      if (streamResponse) clearTimeout(timer);
       res.on('error', reject);
       resolve(res);
     }
@@ -61,17 +65,18 @@ function requestApi(
     req.on('error', (error: NodeJS.ErrnoException) => {
       if (socketPath && (error.code === 'ECONNREFUSED' || error.code === 'ENOENT'))
         reject(Error('Local daemon is offline. Check ' + socketPath + ' and start cocelld.'));
-      else reject(error);
+      else reject(deadline.signal.aborted && streamResponse ? new ApiError(504, 'CoCell response timed out') : error);
     });
+    req.once('close', () => clearTimeout(timer));
     req.end(body);
   });
 }
 
-async function readJson<T>(res: IncomingMessage): Promise<T> {
+async function readJson<T>(res: IncomingMessage, limit = 16 << 20): Promise<T> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of res) {
-    if ((size += chunk.length) > (16 << 20)) throw Error('Response too large');
+    if ((size += chunk.length) > limit) throw Error('Response too large');
     chunks.push(chunk);
   }
   let result;
@@ -198,17 +203,25 @@ export function centerProjectFile(
   connection: RemoteConnection, target: string, path: string, download: boolean,
   headers: OutgoingHttpHeaders, signal: AbortSignal,
 ) {
-  return requestApi(fileEndpoint(target, path, download), 'GET', undefined, signal, 25000, undefined, connection, headers);
+  return requestApi(fileEndpoint(target, path, download), 'GET', undefined, signal, 25000, undefined, connection, headers, true);
+}
+
+export async function openProjectDirectory(target: string, path = '', signal?: AbortSignal, socketPath?: string) {
+  const response = await requestApi(fileEndpoint(target, path, false), 'GET', undefined, signal, 25000, socketPath,
+    undefined, undefined, true);
+  if (response.statusCode !== 200) await readJson(response);
+  return response;
 }
 
 export function listProjectFiles(target: string, path = '', signal?: AbortSignal, socketPath?: string) {
-  return requestApi(fileEndpoint(target, path, false), 'GET', undefined, signal, socketPath ? 25000 : 20000, socketPath)
-    .then(readJson<FileEntry[]>);
+  return openProjectDirectory(target, path, signal, socketPath).then((response) => readJson<FileEntry[]>(response, Infinity));
 }
 
-export async function openProjectFile(target: string, path: string, signal?: AbortSignal, socketPath?: string) {
-  const response = await requestApi(fileEndpoint(target, path, true), 'GET', undefined, signal, 25000, socketPath);
-  if (response.statusCode !== 200 && response.statusCode !== 206) await readJson(response);
+export async function openProjectFile(target: string, path: string, signal?: AbortSignal, socketPath?: string,
+  headers: IncomingHttpHeaders = {}) {
+  const response = await requestApi(fileEndpoint(target, path, true), 'GET', undefined, signal, 25000, socketPath,
+    undefined, fileRequestHeaders(headers), true);
+  if (response.statusCode !== 200 && response.statusCode !== 206 && response.statusCode !== 416) await readJson(response);
   return response;
 }
 

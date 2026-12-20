@@ -72,6 +72,7 @@ Completion archives idle projects after 24 hours. Archive runs early after compl
 Archive changes registration status and retains project files. Restore requires the directory to exist.
 
 Register existing Host directories. Changes reload automatically.
+Registered Host projects support built-in file preview on Linux and WSL.
 The default alias is pwd. Explicit aliases replace the default. PATH commands remain available.
 Removing a registration leaves files intact.`,
   ],

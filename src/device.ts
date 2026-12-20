@@ -111,7 +111,7 @@ export function registerProject(data: Record<string, unknown>) {
   const file = join(projectsDir, name + '.json');
   const existing = readJSON(file);
   if (existing === undefined) createPrivate(file, JSON.stringify(entry, null, 2) + '\n');
-  else if (JSON.stringify(existing) !== JSON.stringify(entry))
+  else if (existing?.name !== name || existing.cwd !== cwd || JSON.stringify(existing.commands) !== JSON.stringify(commands))
     throw new Error(
       'Project name already registered. Use another --name or remove the old registration.',
     );

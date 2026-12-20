@@ -3,6 +3,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { constants, homedir } from 'node:os';
 import type { Readable } from 'node:stream';
+import { readHostFile, supportsHostFileReading } from '../host-files.ts';
 import { validName } from '../transport.ts';
 import { commands, DriverError, type Driver, type IO, type Project } from './driver.ts';
 
@@ -11,6 +12,7 @@ export function host(load: () => Project[], previewPorts = true, deviceCommands?
     throw new Error('Connector requires POSIX process groups. Use WSL on Windows.');
   return {
     supportsPty: true, localFiles: true, deviceCommands, list: async () => load(), exec,
+    readFile: supportsHostFileReading() ? readHostFile : undefined,
     ...(previewPorts && {
       preview: {
         ports: () => true,

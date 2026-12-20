@@ -115,11 +115,29 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
     return view(p).lifecycle;
   }
 
+  async function occupy<T>(project: Project, run: () => Promise<T>) {
+    if (closing) throw busy();
+    const p = records.get(project.name);
+    if (p?.managed) {
+      if (p.job || p.failed || p.archived || p.cwd !== project.cwd || !accessible(p)) throw busy();
+    } else if (current(project.name)?.cwd !== project.cwd ||
+        (p?.cwd === project.cwd && (p.job || p.failed || p.archived))) throw busy();
+    counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
+    try {
+      return await run();
+    } finally {
+      const next = counts.get(project.name)! - 1;
+      if (next) counts.set(project.name, next);
+      else counts.delete(project.name);
+    }
+  }
+
   return {
     supportsPty: base.supportsPty,
     localFiles: base.localFiles,
     deviceCommands: base.deviceCommands,
     preview: base.preview,
+    readFile: base.readFile,
     changeProject: change,
     unregisterProject(name) {
       const p = records.get(name);
@@ -158,7 +176,7 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
       }
       const items = registered.map((p) => {
         const record = records.get(p.name);
-        if (record && record.cwd === p.cwd) return { ...view(record), commands: p.commands };
+        if (record && record.cwd === p.cwd) return { ...p, lifecycle: view(record).lifecycle };
         return { ...p, lifecycle: { status: 'active' as const, managed: false, completedAt: null } };
       });
       for (const p of records.values()) {
@@ -173,19 +191,7 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
     async exec(project, path, args, io) {
       if (closing) throw busy();
       if (!project) return base.exec(undefined, path, args, io);
-      const p = records.get(project.name);
-      if (p?.managed) {
-        if (p.job || p.failed || p.archived || p.cwd !== project.cwd || !accessible(p)) throw busy();
-      } else if (current(project.name)?.cwd !== project.cwd ||
-          (p?.cwd === project.cwd && (p.job || p.failed || p.archived))) throw busy();
-      counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
-      try {
-        return await base.exec(project, path, args, io);
-      } finally {
-        const next = counts.get(project.name)! - 1;
-        if (next) counts.set(project.name, next);
-        else counts.delete(project.name);
-      }
+      return occupy(project, () => base.exec(project, path, args, io));
     },
   };
 }

@@ -89,7 +89,7 @@ type ProjectStream = {
   actor: string | null;
   project: string;
   cwd: string;
-  permits(project: Project): boolean;
+  permits?(project: Project): boolean;
   cancel(error: Problem): void;
 };
 
@@ -273,7 +273,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     { project, actor, permits, req, out, operation, input, head, download }: {
       project: Project;
       actor: Identity;
-      permits(project: Project): boolean;
+      permits?(project: Project): boolean;
       req: IncomingMessage;
       out: ServerResponse | Duplex;
       operation: PreviewOpen;
@@ -284,7 +284,8 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
   ) {
     if (out.destroyed) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
-      const fileTimeout = operation.kind === 'file' ? project.fileTimeout : undefined;
+      const fileRequest = operation.kind === 'file';
+      const fileTimeout = fileRequest ? project.fileTimeout : undefined;
       const read = { device, actor: actor.id, project: operation.project, cwd: project.cwd, permits, cancel: finish };
       let proxy: ReturnType<typeof forwardPreview> | undefined;
       function handshakeEnded() {
@@ -309,7 +310,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         ended(reason) {
           const timedOut = reason === 'timeout';
           finish(new Problem(timedOut ? 504 : 502,
-            fileTimeout ? (timedOut ? 'File read timed out' : 'File connection closed') : 'Project service connection closed'));
+            fileRequest ? (timedOut ? 'File read timed out' : 'File connection closed') : 'Project service connection closed'));
         },
         attach(channel) {
           proxy = forwardPreview(channel, req, out, input, finish, head, download);
@@ -340,7 +341,6 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       throw new Problem(409, 'Project file access unavailable');
     return openHttpPreview(device, {
       project, actor, req, out: res,
-      permits: (p) => previewAvailable(p) && p.capabilities?.files === true && p.fileTimeout === project.fileTimeout,
       operation: { kind: 'file', project: name, cwd: project.cwd, ...file },
       input: { method: 'GET', path: file.path, headers: fileRequestHeaders(req.headers) },
       download: file.download ? file.path : undefined,
@@ -431,7 +431,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         active.projects = projects;
         active.commands = commands;
         for (const read of projectStreams) {
-          if (read.device !== active) continue;
+          if (read.device !== active || !read.permits) continue;
           const project = projects.get(read.project);
           if (!project || project.cwd !== read.cwd || !read.permits(project))
             read.cancel(new Problem(409, 'Project unavailable'));

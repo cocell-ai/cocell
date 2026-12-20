@@ -1,8 +1,6 @@
 import type { IncomingHttpHeaders, OutgoingHttpHeaders } from 'node:http';
 
-export const projectFileLimit = 12 << 20;
 export const projectFileTimeout = 20000;
-export const projectFileStderrLimit = 64 << 10;
 
 export type ProjectFileOutput = {
   start(status: number, headers: OutgoingHttpHeaders): void;

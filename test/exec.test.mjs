@@ -4,7 +4,8 @@ import { spawn, execFile } from 'node:child_process';
 import { createServer, request } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, statSync,
+  rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { listen } from '../dist/server.js';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -145,6 +146,200 @@ async function fixture(t, previousDevice) {
   return { run, start, manage, connect, issue, login, connector, server, listed, env, key, dir, workspace };
 }
 
+test('Host file preview works through the local daemon and standalone Connector', {
+  skip: process.platform !== 'linux', timeout: 30000,
+}, async (t) => {
+  const { run, start, connector, env, key, listed, dir, workspace } = await fixture(t);
+  const nested = join(workspace, 'nested');
+  mkdirSync(nested);
+  const markdown = '# Preview\n\nCoCell 文件预览。\n';
+  const binary = randomBytes(13 << 20);
+  writeFileSync(join(nested, 'readme.md'), markdown);
+  writeFileSync(join(nested, 'bytes.bin'), binary);
+  const crowded = join(workspace, 'crowded');
+  mkdirSync(crowded);
+  for (let i = 0; i <= 4000; i++) writeFileSync(join(crowded, String(i)), '');
+  const outside = join(dir, 'outside');
+  writeFileSync(outside, 'outside');
+  symlinkSync(outside, join(workspace, 'symlink'));
+  symlinkSync(nested, join(workspace, 'link-dir'));
+  symlinkSync('nested/readme.md', join(workspace, 'link-file'));
+  linkSync(outside, join(workspace, 'hardlink'));
+  await exec('/usr/bin/mkfifo', [join(workspace, 'fifo')]);
+  await run('project', 'add', '.', '--name', 'builtin');
+  await run('project', 'add', '.', '--name', 'legacy', '--command', 'cocell-read=/bin/false');
+
+  // Also exercise an explicit CONFIG.json, including live configuration changes.
+  connector.kill();
+  await connector.done;
+  await eventually(async () => (await listed()) === 0);
+  const socketPath = join(env.XDG_CONFIG_HOME, 'cocell', 'connector.sock');
+  const registrations = join(env.XDG_CONFIG_HOME, 'cocell', 'projects');
+  const entries = ['builtin', 'legacy'].map((name) =>
+    JSON.parse(readFileSync(join(registrations, name + '.json'), 'utf8')));
+  const config = join(dir, 'connector.json');
+  function save(path, value) {
+    writeFileSync(path + '.tmp', JSON.stringify(value), { mode: 0o600 });
+    renameSync(path + '.tmp', path);
+  }
+  const legacy = entries.find((item) => item.name === 'legacy');
+  legacy.previewFiles = false;
+  save(join(registrations, 'legacy.json'), legacy);
+  save(config, { projects: entries });
+  const standaloneEnv = { COCELL_DEVICE_TOKEN: key, COCELL_PROJECT_DIR: join(dir, 'remote-lifecycle') };
+  const standalone = start(['connect', config], standaloneEnv);
+  await eventually(async () => (await listed()) === 2);
+
+  function get(target, section, path = '', headers) {
+    return new Promise((resolve, reject) => {
+      const url = '/v1/projects/' + target + '/' + section + (path ? '?' + new URLSearchParams({ path }) : '');
+      const req = request({ socketPath, path: url, headers }, async (res) => {
+        try {
+          const chunks = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+        } catch (error) { reject(error); }
+      });
+      req.on('error', reject).end();
+    });
+  }
+  function pauseDownload(target) {
+    return new Promise((resolve, reject) => {
+      const path = `/v1/projects/${target}/files/content?path=nested%2Fbytes.bin`;
+      const req = request({ socketPath, path }, (res) => {
+        res.pause();
+        res.on('error', reject);
+        resolve({ req, res });
+      });
+      req.on('error', reject).end();
+    });
+  }
+  async function finishDownload({ res }) {
+    const chunks = [];
+    for await (const chunk of res) chunks.push(chunk);
+    assert.equal(res.complete, true);
+    assert.deepEqual(Buffer.concat(chunks), binary);
+  }
+  for (const device of ['local', 'dev']) {
+    const target = device + '/builtin';
+    const describe = JSON.parse((await run('project', 'inspect', target)).stdout);
+    assert.deepEqual(describe.commands, ['pwd']);
+    assert.equal(describe.capabilities.files, true);
+    const root = JSON.parse((await get(target, 'files', workspace)).body);
+    assert.deepEqual(root.map((item) => item.name).sort(), ['crowded', 'hardlink', 'link-dir', 'link-file', 'nested']);
+    assert.equal(root.find((item) => item.name === 'nested').directory, true);
+    const files = await get(target, 'files', 'nested');
+    assert.deepEqual(JSON.parse(files.body).sort((a, b) => a.name.localeCompare(b.name)), [
+      { name: 'bytes.bin', directory: false, size: binary.length },
+      { name: 'readme.md', directory: false, size: Buffer.byteLength(markdown) },
+    ]);
+    assert.equal((await get(target, 'files/content', 'nested/readme.md')).body.toString(), markdown);
+    assert.equal((await run('file', 'download', target, 'nested/readme.md')).stdout, markdown);
+    const downloaded = await get(target, 'files/content', 'nested/bytes.bin');
+    assert.match(downloaded.headers['content-disposition'], /attachment;.*bytes\.bin/);
+    assert.equal(downloaded.headers['accept-ranges'], 'bytes');
+    assert.equal(Number(downloaded.headers['content-length']), binary.length);
+    assert.deepEqual(downloaded.body, binary);
+    for (const [range, start, end] of [
+      ['bytes=12582913-12600000', 12582913, 12600000],
+      [`bytes=${binary.length - 1024}-`, binary.length - 1024, binary.length - 1],
+      ['bytes=-2048', binary.length - 2048, binary.length - 1],
+    ]) {
+      const partial = await get(target, 'files/content', 'nested/bytes.bin', { range });
+      assert.equal(partial.status, 206);
+      assert.equal(partial.headers['content-range'], `bytes ${start}-${end}/${binary.length}`);
+      assert.equal(Number(partial.headers['content-length']), end - start + 1);
+      assert.deepEqual(partial.body, binary.subarray(start, end + 1));
+    }
+    const outsideRange = await get(target, 'files/content', 'nested/bytes.bin', { range: `bytes=${binary.length}-` });
+    assert.equal(outsideRange.status, 416);
+    assert.equal(outsideRange.headers['content-range'], `bytes */${binary.length}`);
+    assert.equal(outsideRange.body.length, 0);
+    const suffix = await get(target, 'files/content', 'nested/readme.md', { range: 'bytes=-1000' });
+    assert.equal(suffix.status, 206);
+    assert.equal(suffix.body.toString(), markdown);
+    const caseInsensitive = await get(target, 'files/content', 'nested/readme.md', { range: 'BYTES=0-1' });
+    assert.equal(caseInsensitive.status, 206);
+    assert.equal(caseInsensitive.body.toString(), '# ');
+    const changed = await get(target, 'files/content', 'nested/readme.md', { range: 'bytes=0-1', 'if-range': '"stale"' });
+    assert.equal(changed.status, 200);
+    assert.equal(changed.body.toString(), markdown);
+    assert.equal((await get(target, 'files/content', 'hardlink')).body.toString(), 'outside');
+    for (const path of ['link-file', 'link-dir/readme.md'])
+      assert.equal((await get(target, 'files/content', path)).body.toString(), markdown);
+    for (const path of [outside, 'symlink', 'fifo'])
+      assert.equal((await get(target, 'files/content', path)).status, 404, path);
+    assert.deepEqual(JSON.parse((await get(target, 'files', 'link-dir')).body), JSON.parse(files.body));
+    assert.equal((await get(target, 'files/content', '../outside')).status, 400);
+    assert.equal(JSON.parse((await get(target, 'files', 'crowded')).body).length, 4001);
+    assert.equal((await get(device + '/legacy', 'files/content', 'nested/readme.md')).body.toString(), markdown);
+    const paused = await pauseDownload(target);
+    assert.equal(paused.res.statusCode, 200);
+    await run('project', 'complete', target);
+    await run('project', 'archive', target);
+    await eventually(async () => (await get(target, 'files')).status === 409);
+    await finishDownload(paused);
+  }
+  const abandoned = await pauseDownload('local/legacy');
+  assert.equal(abandoned.res.statusCode, 200);
+  const closed = new Promise((resolve) => abandoned.res.once('close', resolve));
+  abandoned.req.destroy();
+  await closed;
+  assert.equal(abandoned.res.complete, false);
+
+  const downloads = await Promise.all(['local/legacy', 'dev/legacy'].map(pauseDownload));
+  for (const { res } of downloads) assert.equal(res.statusCode, 200);
+  await run('project', 'remove', 'legacy');
+  save(config, { projects: entries.filter((item) => item.name !== 'legacy') });
+  for (const target of ['local/legacy', 'dev/legacy'])
+    await eventually(async () => (await get(target, 'files')).status === 404);
+  await Promise.all(downloads.map(finishDownload));
+  await run('project', 'create', 'dev/managed');
+  await eventually(async () => (await get('dev/managed', 'files')).status === 200);
+  standalone.kill();
+  await standalone.done;
+  await eventually(async () => (await listed()) === 0);
+  start(['connect', config], standaloneEnv);
+  await eventually(async () => (await get('dev/managed', 'files')).status === 200);
+});
+
+test('automatic archive permits an in-flight Host read to continue until the caller aborts', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { lifecycle } = await import('../dist/projects.js');
+  const { host } = await import('../dist/drivers/host.js');
+  const { Problem } = await import('../dist/management.js');
+  const { readHostProjectFile } = await import('../dist/device-files.js');
+  const dir = mkdtempSync(join(tmpdir(), 'cocell-file-occupation-'));
+  const cwd = join(dir, 'workspace');
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'a'), 'test');
+  const driver = await lifecycle('dev', host(() => [{ name: 'app', cwd, commands: new Map() }]), dir);
+  t.after(() => { driver.close(); rmSync(dir, { recursive: true, force: true }); });
+  await driver.list();
+  driver.changeProject({ action: 'complete', project: 'app' });
+  const [project] = await driver.list();
+  const controller = new AbortController();
+  const blocked = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cancelled = assert.rejects(readHostProjectFile(driver, project, { path: 'a', download: true }, {}, {
+    start() {},
+    write(_bytes, signal) {
+      blocked.resolve(signal);
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  }, controller.signal), { status: 409 });
+  const transfer = await blocked.promise;
+  t.mock.timers.tick(30000);
+  assert.equal(transfer.aborted, false);
+  t.mock.method(Date, 'now', () => project.lifecycle.completedAt + 86400001);
+  const [archived] = await driver.list();
+  assert.equal(archived.lifecycle.status, 'archived');
+  assert.equal(transfer.aborted, false);
+  controller.abort(new Problem(409, 'Caller disconnected'));
+  await cancelled;
+});
+
 test(
   'registration, pipe forwarding, authorization, rotation and live revocation',
   { timeout: 30000 },
@@ -152,8 +347,6 @@ test(
     const { run, start, manage, connect, issue, login, connector, listed, env, key, dir, workspace } =
       await fixture(t, { device: 'dev', url: 'ws://127.0.0.1:1' });
     writeFileSync(join(workspace, 'keep.txt'), 'project data');
-    const reader = join(dir, 'reader');
-    writeFileSync(reader, '#!/bin/sh\n[ "$1" = read ] && cat "$2"\n', { mode: 0o755 });
     await run(
       'project',
       'add',
@@ -164,14 +357,10 @@ test(
       'cat=/bin/cat',
       '--command',
       'sh=/bin/sh',
-      '--command',
-      'cocell-read=' + reader,
     );
     await eventually(async () => (await listed()) === 1);
     assert.equal(JSON.parse((await run('project', 'inspect', 'local/app')).stdout).cwd, workspace);
     assert.equal((await run('exec', 'local/app', '--', 'pwd')).stdout.trim(), workspace);
-    assert.equal((await run('file', 'download', 'local/app', 'keep.txt')).stdout, 'project data');
-    assert.equal((await run('file', 'download', 'dev/app', 'keep.txt')).stdout, 'project data');
     const service = createServer((_, res) => res.end('preview ok'));
     service.listen(0, '127.0.0.1');
     await once(service, 'listening');
