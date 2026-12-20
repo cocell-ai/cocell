@@ -1,7 +1,9 @@
-name: Release CoCell CLI
+name: CoCell CLI CI
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v[0-9]*'
 
@@ -9,7 +11,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  package:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -27,19 +29,21 @@ jobs:
       - name: Build and pack the CLI
         run: |
           version=$(node -p "require('./package.json').version")
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "Release tag must match package.json version v$version" >&2
             exit 1
           fi
           pnpm install --frozen-lockfile
           pnpm build
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/cocell-release"
+          archive=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/cocell-release")
+          cd "$RUNNER_TEMP/cocell-release"
+          sha256sum "$archive" > "$archive.sha256"
 
       - name: Check the installable package
         run: |
-          archive="$RUNNER_TEMP/cocell-cli-${GITHUB_REF_NAME#v}.tgz"
           cd "$(mktemp -d "$RUNNER_TEMP/cocell-install.XXXXXX")"
-          npm install --no-audit --no-fund --omit=optional "$archive"
+          npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP"/cocell-release/*.tgz
           node_modules/.bin/cocell --version
           node_modules/.bin/cocelld --help
           node --input-type=module -e 'await import("@cocell/cli/api")'
@@ -47,12 +51,17 @@ jobs:
           test -s node_modules/@cocell/cli/sql/schema.sql
           test -s node_modules/@cocell/cli/sql/device-pairings.sql
 
-      - name: Publish the release asset
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cocell-cli-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cocell-release/
+          if-no-files-found: error
+
+      - name: Publish the release assets
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=${GITHUB_REF_NAME#v}
-          archive="cocell-cli-$version.tgz"
-          (cd "$RUNNER_TEMP" && sha256sum "$archive" > "$archive.sha256")
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/$archive" \
-            "$RUNNER_TEMP/$archive.sha256" --verify-tag --generate-notes
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/cocell-release/* \
+            --verify-tag --generate-notes
