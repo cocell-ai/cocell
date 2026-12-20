@@ -1,6 +1,6 @@
 import { WebSocket } from 'ws';
 import type { IncomingHttpHeaders } from 'node:http';
-import { centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo, type ProjectLifecycle } from './api.ts';
+import { ApiError, centerApi, centerProjectFile, type ClientIdentity, type DeviceInfo, type ProjectInfo, type ProjectLifecycle } from './api.ts';
 import { runConnector } from './connector.ts';
 import { loginRemote, remoteActor, waitForDeviceIdentity, type savedRegistration } from './daemon-config.ts';
 import { centerPreviewTarget, proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
@@ -97,20 +97,16 @@ export function daemonRemote(server?: string, registration?: ReturnType<typeof s
         'POST', action === 'create' ? { device, name: project } : undefined, signal);
     },
     async file(device: string, name: string, file: ProjectFile, headers: IncomingHttpHeaders, out: ProjectFileOutput, signal: AbortSignal) {
-      const deadline = AbortSignal.timeout(25000);
-      const transfer = AbortSignal.any([signal, deadline]);
-      try {
-        const response = await centerProjectFile(requireActor(), device + '/' + name, file.path,
-          file.download, fileRequestHeaders(headers), transfer);
-        try {
-          out.start(response.statusCode ?? 502, fileResponseHeaders(response.headers));
-          for await (const chunk of response) await out.write(chunk, transfer);
-        } finally {
-          if (!response.complete) response.destroy();
-        }
-      } catch (error) {
-        if (deadline.aborted) throw new Problem(504, 'File read timed out');
+      const response = await centerProjectFile(requireActor(), device + '/' + name, file.path,
+        file.download, fileRequestHeaders(headers), signal).catch((error) => {
+        if (error instanceof ApiError && error.status === 504) throw new Problem(504, 'File read timed out');
         throw error;
+      });
+      try {
+        out.start(response.statusCode ?? 502, fileResponseHeaders(response.headers));
+        for await (const chunk of response) await out.write(chunk, signal);
+      } finally {
+        if (!response.complete) response.destroy();
       }
     },
     service(route: ServiceRoute, exchange: PreviewExchange) {

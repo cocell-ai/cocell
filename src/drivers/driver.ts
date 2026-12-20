@@ -4,6 +4,8 @@ import { validName } from '../transport.ts';
 import type { PreviewTarget } from '../preview-stream.ts';
 import type { ProjectLifecycle } from '../api.ts';
 import type { ProjectOperation } from '../project-operation.ts';
+import type { IncomingHttpHeaders } from 'node:http';
+import type { ProjectFileOutput } from '../project-files.ts';
 
 export interface Project {
   name: string;
@@ -35,6 +37,8 @@ export interface Driver {
   };
   list(): Promise<Project[]>;
   exec(project: Project | undefined, path: string, args: string[], io: IO): Promise<number>;
+  readFile?(project: Project, path: string, download: boolean, headers: IncomingHttpHeaders,
+    out: ProjectFileOutput, signal: AbortSignal): Promise<void>;
   changeProject?(operation: ProjectOperation): ProjectLifecycle;
 }
 

@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const bin = join(homedir(), '.local', 'bin');
 const root = join(homedir(), '.local', 'share', 'cocell', 'client');
@@ -26,11 +27,12 @@ mkdirSync(bin, { recursive: true });
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const release = mkdtempSync(join(root, 'cli-'));
 cpSync('dist', join(release, 'dist'), { recursive: true });
-for (const name of ['ws', 'postgres'])
-  cpSync('node_modules/' + name, join(release, 'node_modules', name), {
-    recursive: true,
-    dereference: true,
-  });
+cpSync('package.json', join(release, 'package.json'));
+cpSync('pnpm-lock.yaml', join(release, 'pnpm-lock.yaml'));
+execFileSync('pnpm', ['install', '--prod', '--no-optional', '--offline', '--frozen-lockfile'], {
+  cwd: release,
+  stdio: 'inherit',
+});
 const native = 'node_modules/node-pty';
 const binaries = existsSync(join(native, 'build/Release/pty.node'))
   ? 'build/Release'
@@ -38,7 +40,6 @@ const binaries = existsSync(join(native, 'build/Release/pty.node'))
 for (const part of ['package.json', 'LICENSE', 'lib', binaries]) {
   cpSync(join(native, part), join(release, native, part), { recursive: true });
 }
-cpSync('package.json', join(release, 'package.json'));
 for (const [name, script] of programs) {
   const entry = join(release, 'dist', script);
   const code = readFileSync(entry, 'utf8').replace(/^#!.*/, () => '#!' + process.execPath);

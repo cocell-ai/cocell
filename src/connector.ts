@@ -6,12 +6,11 @@ import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
-import { deviceFileCapabilities, registeredFileReader, streamHostProjectFile } from './device-files.ts';
+import { deviceFileCapabilities, hostFileReader, streamHostProjectFile } from './device-files.ts';
 import { host, hostProjects } from './drivers/host.ts';
 import { commands, deviceCommands, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 import { proxyPreview } from './preview-stream.ts';
 import { performProjectOperation } from './project-operation.ts';
-import { Problem } from './management.ts';
 
 function terminalSize(value: unknown): TerminalSize {
   const { cols, rows } = value as TerminalSize;
@@ -177,9 +176,6 @@ export async function runConnector(
       advertiseDeviceCommands = response.headers['x-cocell-device-commands'] === '1';
     });
     const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
-    const hostReads = new Map<WebSocket, {
-      project: Project; reader: string; controller: AbortController;
-    }>();
     let refresh: NodeJS.Timeout;
     let last = '';
     async function publish() {
@@ -190,14 +186,6 @@ export async function runConnector(
         paths = deviceCommands(items, driver.deviceCommands);
         for (const [socket, { command, path }] of deviceExecs) {
           if (paths.get(command) !== path) socket.close(1008, 'Device command changed');
-        }
-        for (const { project, reader, controller } of hostReads.values()) {
-          const current = projects.get(project.name);
-          const latest = current && registeredFileReader(driver, current);
-          const status = current?.lifecycle?.status;
-          if (current?.cwd !== project.cwd || latest !== reader ||
-              (status && status !== 'active' && status !== 'completed'))
-            controller.abort(new Problem(409, 'Project unavailable'));
         }
         const snapshot = items.map((item) => {
           const files = deviceFileCapabilities(driver, item);
@@ -247,7 +235,7 @@ export async function runConnector(
         sessions.delete(socket);
         deviceExecs.delete(socket);
       });
-      socket.once('message', (data, binary) => {
+      socket.once('message', async (data, binary) => {
         if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
         if (binary) return socket.close(1008, 'Invalid request payload');
         const text = data.toString();
@@ -267,27 +255,28 @@ export async function runConnector(
           const command = project.commands.get(request.command) ?? request.command;
           return void launchExec(socket, driver, project, command, text);
         }
-        const current = projects.get(request.project);
-        const status = current?.lifecycle?.status;
-        if (!current || current.cwd !== request.cwd || (status && status !== 'active' && status !== 'completed'))
-          return socket.close(1008, 'Project unavailable');
         const input = readPreviewFrame(text, request);
         if (!input) return socket.close(1008, 'Invalid preview request');
-        if (request.kind === 'file') {
-          const reader = registeredFileReader(driver, current);
-          if (reader) {
-            const controller = new AbortController();
-            hostReads.set(socket, { project: current, reader, controller });
-            void streamHostProjectFile(socket, driver, current, request, controller).finally(() => hostReads.delete(socket));
+        try {
+          const current = request.kind === 'file'
+            ? (await driver.list()).find((project) => project.name === request.project)
+            : projects.get(request.project);
+          if (socket.readyState !== WebSocket.OPEN) return;
+          const status = current?.lifecycle?.status;
+          if (!current || current.cwd !== request.cwd || (status && status !== 'active' && status !== 'completed')) {
+            if (request.kind !== 'file') return socket.close(1008, 'Project unavailable');
+            socket.send(JSON.stringify({ status: 409, headers: { 'content-type': 'application/json' } }));
+            socket.send(Buffer.from(JSON.stringify({ error: 'Project file access unavailable' })));
+            socket.send('eof');
             return;
           }
-        }
-        try {
+          if (request.kind === 'file' && hostFileReader(driver, current))
+            return void streamHostProjectFile(socket, driver, current, request, input.headers);
           const target = request.kind === 'service'
             ? preview?.service(current, request.port, request.path)
             : preview?.file?.(current, request.path, request.download);
           if (!target) {
-            socket.send(JSON.stringify({ status: 403, headers: {} }));
+            socket.send(JSON.stringify({ status: request.kind === 'file' && driver.localFiles ? 409 : 403, headers: {} }));
             socket.send('eof');
             return;
           }

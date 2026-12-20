@@ -6,7 +6,7 @@ import { configDir } from './config.ts';
 import { launchExec } from './connector.ts';
 import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import { configuredDeviceCommands, registeredProjects, registerProject, unregisterProject } from './device.ts';
-import { readHostProjectFile, registeredFileReader } from './device-files.ts';
+import { readHostProjectFile, hostFileReader } from './device-files.ts';
 import { deviceCommands, type Project } from './drivers/driver.ts';
 import { host } from './drivers/host.ts';
 import { Problem, projectOperationValue, type ProjectFile } from './management.ts';
@@ -22,17 +22,13 @@ export async function daemonLocal(previewPorts?: boolean) {
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;
-  const streams = new Set<{ project: Project; permits(project: Project): boolean; cancel(reason: Problem): void }>();
+  const services = new Set<{ project: Project; cancel(reason: Problem): void }>();
   let commands = new Map<string, string>();
   const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
 
   function previewAvailable(project: Project) {
     const status = project.lifecycle?.status;
     return !status || status === 'active' || status === 'completed';
-  }
-
-  function availableReader(project: Project) {
-    if (previewAvailable(project)) return registeredFileReader(driver, project);
   }
 
   function permitsService(project: Project) {
@@ -45,9 +41,9 @@ export async function daemonLocal(previewPorts?: boolean) {
       for (const [socket, { command, path }] of deviceExecs) {
         if (commands.get(command) !== path) socket.close(1008, 'Device command changed');
       }
-      for (const stream of streams) {
+      for (const stream of services) {
         const current = items.find((item) => item.name === stream.project.name);
-        if (!current || current.cwd !== stream.project.cwd || !stream.permits(current))
+        if (!current || current.cwd !== stream.project.cwd || !permitsService(current))
           stream.cancel(new Problem(409, 'Project unavailable'));
       }
       return items;
@@ -55,7 +51,7 @@ export async function daemonLocal(previewPorts?: boolean) {
   }
 
   function describe(project: Project): ProjectInfo {
-    const files = registeredFileReader(driver, project) ? true : undefined;
+    const files = hostFileReader(driver, project) ? true : undefined;
     const ports = driver.preview?.ports(project);
     return {
       device: 'local', project: project.name, cwd: project.cwd, commands: [...project.commands.keys()],
@@ -70,23 +66,8 @@ export async function daemonLocal(previewPorts?: boolean) {
     return project;
   }
 
-  async function file(_device: string, name: string, file: ProjectFile, _headers: IncomingHttpHeaders, out: ProjectFileOutput, signal: AbortSignal) {
-    const project = await find(name);
-    const reader = availableReader(project);
-    if (!reader) throw new Problem(409, 'Project file access unavailable');
-    signal.throwIfAborted();
-    const controller = new AbortController();
-    const read = {
-      project,
-      permits: (current: Project) => availableReader(current) === reader,
-      cancel: (reason: Problem) => controller.abort(reason),
-    };
-    streams.add(read);
-    try {
-      await readHostProjectFile(driver, project, file, out, AbortSignal.any([signal, controller.signal]));
-    } finally {
-      streams.delete(read);
-    }
+  async function file(_device: string, name: string, file: ProjectFile, headers: IncomingHttpHeaders, out: ProjectFileOutput, signal: AbortSignal) {
+    await readHostProjectFile(driver, await find(name), file, headers, out, signal);
   }
 
   async function service(route: ServiceRoute, exchange: PreviewExchange) {
@@ -94,13 +75,13 @@ export async function daemonLocal(previewPorts?: boolean) {
     const target = permitsService(project) && driver.preview?.service(project, route.port, route.path);
     if (!target) throw new Problem(409, 'Project port unavailable');
     const controller = new AbortController();
-    const stream = { project, permits: permitsService, cancel: (reason: Problem) => controller.abort(reason) };
-    streams.add(stream);
+    const stream = { project, cancel: (reason: Problem) => controller.abort(reason) };
+    services.add(stream);
     const signal = exchange.signal ? AbortSignal.any([exchange.signal, controller.signal]) : controller.signal;
     try {
       await proxyDaemonService({ ...exchange, signal }, target);
     } finally {
-      streams.delete(stream);
+      services.delete(stream);
     }
   }
 
