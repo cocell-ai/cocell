@@ -39,7 +39,7 @@ Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   [
     'connect',
     `cocell connect [--server URL] [--token TOKEN|-] [--background] [--preview-ports|--no-preview-ports]
-cocell connect [--driver host|cellbox] CONFIG.json
+cocell connect CONFIG.json
 
 connect  Supply --server URL to pair a new device in the Web UI, or --token - to read an existing device token.
 The Server resolves the device ID from its token. After device login, connect can reuse that token.
@@ -67,11 +67,9 @@ cocell project create|inspect|complete|archive|restore DEVICE/NAME
 Normal devices manage their own projects. Admin devices and Web credentials can manage all.
 Use local/NAME for the Host Connector on this machine.
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
-COCELL_ARCHIVE_DIR may point to an existing private backup mount (default PROJECT_DIR/archives).
 Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
-Use --driver cellbox and set COCELL_PROJECT_REVISION for managed Cellbox projects.
 Completion archives idle projects after 24 hours. Archive runs early after completion.
-Only created projects release storage. Restore reactivates an archived or completed project.
+Archive changes registration status and retains project files. Restore requires the directory to exist.
 
 Register existing Host directories. Changes reload automatically.
 The default alias is pwd. Explicit aliases replace the default. PATH commands remain available.
@@ -131,13 +129,11 @@ async function main() {
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (
     command === 'connect' &&
-    (!args.length || (args[0].startsWith('-') && args[0] !== '--driver'))
+    (!args.length || args[0].startsWith('-'))
   )
     return (await import('./device.ts')).device(args);
   if (command === 'connect' && args.length === 1)
     return (await import('./connector.ts')).connect(args[0]);
-  if (command === 'connect' && args.length === 3 && args[0] === '--driver')
-    return (await import('./connector.ts')).connect(args[2], args[1]);
   if (command === 'exec') {
     const tty = args[0] === '-it';
     if (tty) args.shift();

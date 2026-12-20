@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
+import { createServer, request } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { listen } from '../dist/server.js';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -15,6 +16,33 @@ const cli = resolve('dist/cli.js');
 const daemon = resolve('dist/cocelld.js');
 
 const exec = promisify(execFile);
+
+test('automatic archive persists registration status and preserves the directory', async (t) => {
+  const { lifecycle } = await import('../dist/projects.js');
+  const { host } = await import('../dist/drivers/host.js');
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'cocell-archive-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let driver = await lifecycle('dev', host(() => []), dir);
+  await driver.list();
+  driver.changeProject({ action: 'create', project: 'timer' });
+  const workspace = (await driver.list())[0].cwd;
+  writeFileSync(join(workspace, 'keep.txt'), 'keep');
+  driver.changeProject({ action: 'complete', project: 'timer' });
+  driver.close();
+  const db = new DatabaseSync(join(dir, 'projects.sqlite'));
+  db.prepare("UPDATE projects SET state = json_set(state, '$.completedAt', ?) WHERE name = 'timer'").run(Date.now() - 86400001);
+  db.close();
+  driver = await lifecycle('dev', host(() => []), dir);
+  assert.equal((await driver.list())[0].lifecycle.status, 'archived');
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'keep');
+  driver.close();
+  driver = await lifecycle('dev', host(() => []), dir);
+  assert.equal((await driver.list())[0].lifecycle.status, 'archived');
+  assert.equal(driver.changeProject({ action: 'restore', project: 'timer' }).status, 'active');
+  driver.close();
+});
+
 async function eventually(check) {
   const until = Date.now() + 6000;
   while (!(await check())) {
@@ -109,7 +137,7 @@ async function fixture(t, previousDevice) {
     }
   });
   function connect(secret) {
-    const p = start(['connect', '--token', '-']);
+    const p = start(['connect', '--token', '-'], { COCELL_PROJECT_DIR: join(dir, 'remote-lifecycle') });
     p.stdin.end(secret);
     return p;
   }
@@ -123,6 +151,9 @@ test(
   async (t) => {
     const { run, start, manage, connect, issue, login, connector, listed, env, key, dir, workspace } =
       await fixture(t, { device: 'dev', url: 'ws://127.0.0.1:1' });
+    writeFileSync(join(workspace, 'keep.txt'), 'project data');
+    const reader = join(dir, 'reader');
+    writeFileSync(reader, '#!/bin/sh\n[ "$1" = read ] && cat "$2"\n', { mode: 0o755 });
     await run(
       'project',
       'add',
@@ -133,8 +164,33 @@ test(
       'cat=/bin/cat',
       '--command',
       'sh=/bin/sh',
+      '--command',
+      'cocell-read=' + reader,
     );
     await eventually(async () => (await listed()) === 1);
+    assert.equal(JSON.parse((await run('project', 'inspect', 'local/app')).stdout).cwd, workspace);
+    assert.equal((await run('exec', 'local/app', '--', 'pwd')).stdout.trim(), workspace);
+    assert.equal((await run('file', 'download', 'local/app', 'keep.txt')).stdout, 'project data');
+    assert.equal((await run('file', 'download', 'dev/app', 'keep.txt')).stdout, 'project data');
+    const service = createServer((_, res) => res.end('preview ok'));
+    service.listen(0, '127.0.0.1');
+    await once(service, 'listening');
+    t.after(() => service.close());
+    const port = service.address().port;
+    for (const target of ['local/app', 'dev/app']) {
+      const content = await new Promise((resolve, reject) => {
+        const req = request({ socketPath: join(env.XDG_CONFIG_HOME, 'cocell', 'connector.sock'),
+          path: '/v1/projects/' + target + '/services/' + port + '/test' }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { body += chunk; });
+          res.on('end', () => res.statusCode === 200 ? resolve(body) : reject(Error(body)));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(content, 'preview ok');
+    }
     assert.equal(await login(key), 0);
     assert.equal(await start(['list']).done, 0);
     assert.equal(await start(['device', 'create', 'peer']).done, 1);
@@ -176,9 +232,43 @@ test(
       ),
       (e) => e.code === 23 && e.stdout === 'a b&c' && e.stderr === 'error\n',
     );
+    for (const target of ['local/app', 'dev/app']) {
+      assert.equal(JSON.parse((await run('project', 'complete', target)).stdout).status, 'completed');
+      assert.equal(JSON.parse((await run('project', 'archive', target)).stdout).status, 'archived');
+      assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'project data');
+      await assert.rejects(run('exec', target, '--', 'pwd'));
+      assert.equal(JSON.parse((await run('project', 'restore', target)).stdout).status, 'active');
+      await eventually(async () => JSON.parse((await run('project', 'inspect', target)).stdout).lifecycle.status === 'active');
+      assert.equal((await run('exec', target, '--', 'pwd')).stdout.trim(), workspace);
+    }
+    assert.equal(JSON.parse((await run('project', 'create', 'local/created')).stdout).status, 'active');
+    const created = JSON.parse((await run('project', 'inspect', 'local/created')).stdout).cwd;
+    writeFileSync(join(created, 'keep.txt'), 'created project data');
+    assert.equal(JSON.parse((await run('project', 'complete', 'local/created')).stdout).status, 'completed');
+    assert.equal(JSON.parse((await run('project', 'archive', 'local/created')).stdout).status, 'archived');
+    assert.equal(readFileSync(join(created, 'keep.txt'), 'utf8'), 'created project data');
+    assert.equal(JSON.parse((await run('project', 'restore', 'local/created')).stdout).status, 'active');
+    await run('project', 'remove', 'created');
+    assert.equal(readFileSync(join(created, 'keep.txt'), 'utf8'), 'created project data');
+    await run('project', 'create', 'local/missing');
+    const missing = JSON.parse((await run('project', 'inspect', 'local/missing')).stdout).cwd;
+    await run('project', 'complete', 'local/missing');
+    await run('project', 'archive', 'local/missing');
+    rmdirSync(missing);
+    await assert.rejects(run('project', 'restore', 'local/missing'));
+    assert.equal(existsSync(missing), false);
+    await run('project', 'remove', 'missing');
+    assert.equal(JSON.parse((await run('project', 'create', 'dev/remote-created')).stdout).status, 'active');
+    await eventually(async () => (await listed()) === 2);
+    const remoteCreated = JSON.parse((await run('project', 'inspect', 'dev/remote-created')).stdout).cwd;
+    writeFileSync(join(remoteCreated, 'keep.txt'), 'remote project data');
+    assert.equal(JSON.parse((await run('project', 'complete', 'dev/remote-created')).stdout).status, 'completed');
+    assert.equal(JSON.parse((await run('project', 'archive', 'dev/remote-created')).stdout).status, 'archived');
+    assert.equal(readFileSync(join(remoteCreated, 'keep.txt'), 'utf8'), 'remote project data');
+    assert.equal(JSON.parse((await run('project', 'restore', 'dev/remote-created')).stdout).status, 'active');
     await run('project', 'remove', 'app');
-    await eventually(async () => (await listed()) === 0);
-    assert(statSync(dir).isDirectory());
+    await eventually(async () => (await listed()) === 1);
+    assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'project data');
     await run(
       'project',
       'add',
@@ -190,7 +280,7 @@ test(
       '--command',
       'sh=/bin/sh',
     );
-    await eventually(async () => (await listed()) === 1);
+    await eventually(async () => (await listed()) === 2);
     await assert.rejects(manage('create', 'dev', '--out', join(dir, 'duplicate')));
     const active = start(['exec', 'dev/app', '--', 'sh', '-c', 'echo $$; exec /bin/sleep 30']);
     const [pid] = await once(active.stdout, 'data');
@@ -208,7 +298,7 @@ test(
     assert.equal(await connector.done, 1);
     assert.equal(await connect(key).done, 1);
     const updated = connect(next);
-    await eventually(async () => (await listed()) === 1);
+    await eventually(async () => (await listed()) === 2);
     assert.equal((await run('exec', 'dev/app', '--', 'pwd')).stdout.trim(), workspace);
     await manage('revoke', 'dev');
     await eventually(async () => (await listed()) === 0);

@@ -6,7 +6,8 @@
     "dist/api.d.ts",
     "dist/client.d.ts",
     "dist/transport.d.ts",
-    "dist/drivers/*.js",
+    "dist/drivers/driver.js",
+    "dist/drivers/host.js",
     "sql/*.sql",
     "skills/cocell/"
   ],

@@ -16,6 +16,7 @@ async function main() {
   } });
   if (values.help) {
     console.log('cocelld [--server URL] [--pair | --token -] [--background]');
+    console.log('Configure shared executables in device-commands.json next to device.json (array of { name, path }).');
     return;
   }
   const server = values.server === undefined ? undefined : serverOrigin(values.server);

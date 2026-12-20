@@ -6,11 +6,11 @@ import type { Readable } from 'node:stream';
 import { validName } from '../transport.ts';
 import { commands, DriverError, type Driver, type IO, type Project } from './driver.ts';
 
-export function host(load: () => Project[], previewPorts = true): Driver {
+export function host(load: () => Project[], previewPorts = true, deviceCommands?: ReadonlyMap<string, string>): Driver {
   if (process.platform === 'win32')
     throw new Error('Connector requires POSIX process groups. Use WSL on Windows.');
   return {
-    supportsPty: true, localFiles: true, list: async () => load(), exec,
+    supportsPty: true, localFiles: true, deviceCommands, list: async () => load(), exec,
     ...(previewPorts && {
       preview: {
         ports: () => true,

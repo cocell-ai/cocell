@@ -24,16 +24,21 @@ interface Project {
 interface Device {
   socket: WebSocket;
   projects: Map<string, Project>;
+  commands: string[];
 }
 
-function parseProjects(raw: string) {
-  let items;
+function parseRegistration(raw: string) {
+  let data;
   try {
-    items = JSON.parse(raw);
+    data = JSON.parse(raw);
   } catch {
     return;
   }
-  if (!Array.isArray(items)) return;
+  const legacy = Array.isArray(data);
+  const items = legacy ? data : data?.projects;
+  const commands = legacy ? [] : data?.commands;
+  if (!Array.isArray(items) || !Array.isArray(commands) ||
+      !commands.every(validName) || new Set(commands).size !== commands.length) return;
   const projects = new Map<string, Project>();
   for (const item of items) {
     if (
@@ -74,7 +79,9 @@ function parseProjects(raw: string) {
       }),
     });
   }
-  return projects;
+  return { projects, commands: legacy
+    ? [...new Set([...projects.values()].filter(previewAvailable).flatMap((project) => project.commands))]
+    : commands as string[] };
 }
 
 type ProjectStream = {
@@ -154,7 +161,10 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       guard(version);
       if (route) return await projectService(route, req, res, actor);
       const result = await management(req, res, store, actor, {
-        online: (id) => devices.has(id),
+        deviceStatus(id) {
+          const device = devices.get(id);
+          return { online: !!device, commands: device?.commands };
+        },
         projects: onlineProjects,
         async change(id, change) {
           guard(version);
@@ -389,6 +399,9 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     for (const socket of server.clients) socket.terminate();
     void store.close();
   });
+  server.on('headers', (headers, req) => {
+    if (req.url?.startsWith('/register/')) headers.push('X-CoCell-Device-Commands: 1');
+  });
   server.on('connection', (socket, req) => {
     socket.on('error', () => socket.terminate());
     alive.add(socket);
@@ -405,16 +418,18 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       });
       socket.on('message', (raw, binary) => {
         if (socket.readyState !== WebSocket.OPEN) return;
-        const projects = !binary && parseProjects(raw.toString());
-        if (!projects || (!active && devices.has(id)))
+        const registration = !binary && parseRegistration(raw.toString());
+        if (!registration || (!active && devices.has(id)))
           return socket.close(1008, 'Invalid projects or duplicate device');
+        const { projects, commands } = registration;
         if (!active) {
-          active = { socket, projects };
+          active = { socket, projects, commands };
           devices.set(id, active);
           clearTimeout(timer);
           void store.seen([id]).catch(() => console.error('Device heartbeat persistence failed'));
         }
         active.projects = projects;
+        active.commands = commands;
         for (const read of projectStreams) {
           if (read.device !== active) continue;
           const project = projects.get(read.project);

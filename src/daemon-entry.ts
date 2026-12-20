@@ -70,7 +70,7 @@ export async function startDaemon(options: {
         return reply(res, 200, identity ? await identity : local.identity());
       }
       if (req.method === 'GET' && path === '/v1/devices')
-        return reply(res, 200, [local.deviceInfo(),
+        return reply(res, 200, [await local.deviceInfo(),
           ...(await remote.listDevices(caller.signal)).filter((entry) => !isLocal(entry.id))]);
       const [, , resource, id, action] = path.split('/');
       if (resource === 'devices' && /^\/v1\/devices(?:\/[\w.-]+(?:\/(?:rotate|token))?)?$/.test(path)) {

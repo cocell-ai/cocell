@@ -18,6 +18,7 @@ import { deviceIdentity, serverOrigin, waitForDeviceIdentity } from './daemon-co
 import { pairConnector } from './pair-connector.ts';
 import { runConnector } from './connector.ts';
 import { host, hostProjects } from './drivers/host.ts';
+import { commands } from './drivers/driver.ts';
 import { validName, validToken } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
@@ -32,7 +33,13 @@ function readJSON(file: string) {
   }
 }
 
-export function managedProjects() {
+export function configuredDeviceCommands() {
+  const paths = commands(readJSON(join(configDir, 'device-commands.json')) ?? []);
+  for (const path of paths.values()) accessSync(path, constants.X_OK);
+  return paths;
+}
+
+export function registeredProjects() {
   mkdirSync(projectsDir, { recursive: true, mode: 0o700 });
   let skipped = 0;
   return () => {
@@ -249,5 +256,5 @@ export async function device(args: string[]) {
     }, values['preview-ports']);
   env.COCELL_DEVICE_TOKEN = token;
   const previewPorts = values['preview-ports'] ?? (saved?.previewPorts !== false);
-  return runConnector(device, token, host(managedProjects(), previewPorts));
+  return runConnector(device, token, host(registeredProjects(), previewPorts, configuredDeviceCommands()));
 }

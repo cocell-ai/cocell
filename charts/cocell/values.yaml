@@ -11,22 +11,17 @@ connector:
   device: ""
   # Stable Pod hostname for tools that bind credentials to the host.
   hostname: ""
-  # COCELL_DEVICE_TOKEN, CELLBOX_CLIENT_ID and model settings.
+  # COCELL_DEVICE_TOKEN and any application-specific settings.
   secret: agent-connector
   serverUrl: ""
   clientTlsSecret: ""
-  cellboxUrl: ""
   # Pre-provisioned, writable by UID 11000. Never share this claim with a Box.
   homeClaim: ""
-  # Optional same-container tools. Policy ConfigMap contains policy.json and
-  # config.json (toolSubject, toolHomes). The claim has one 0700 directory
-  # per tool owned by its UID:GID. Grants are shared by this connector.
-  tools:
-    policyConfigMap: ""
-    credentialsClaim: ""
-    readOnly: false
-  # Each claim must bind the same directory as its Box's dedicated workspace volume.
-  # - {name: app, box: app-box, volumeId: app-data, claim: app-workspace}
+  # Each project claim is mounted at /projects/NAME.
+  # - name: app
+  #   claim: app-workspace
+  #   commands:
+  #     - {name: pwd, path: /bin/pwd}
   projects: []
   resources:
     requests: {cpu: 100m, memory: 512Mi}

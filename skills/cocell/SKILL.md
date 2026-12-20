@@ -21,8 +21,9 @@ disable-model-invocation: true
 ## 项目管理
 
 - `cocell project add DIR [--name NAME]` 注册本机已有目录。需要固定命令别名时，可重复传入 `--command NAME=/absolute/path`。`cocell project remove NAME` 取消本机注册，保留目录里的文件。
-- 用 `cocell project create DEVICE/NAME` 创建空项目。名称最多 44 个字符，由小写字母、数字和中划线组成，首尾须为字母或数字。项目创建和生命周期操作依赖目标设备提供相应能力。
-- `cocell project complete DEVICE/PROJECT` 标记完成，满 24 小时后空闲时自动归档。`cocell project archive DEVICE/PROJECT` 提前归档已完成的项目，可能释放托管项目的工作存储。`cocell project restore DEVICE/PROJECT` 恢复项目。用 `project inspect` 核对操作结果。
+
+- 用 `cocell project create DEVICE/NAME` 创建空目录并登记项目。名称最多 44 个字符，由小写字母、数字和中划线组成。
+- `cocell project complete DEVICE/PROJECT` 标记完成，标记完成满 24 小时后，空闲时自动归档。`cocell project archive DEVICE/PROJECT` 提前归档已完成项目，`cocell project restore DEVICE/PROJECT` 在目录仍存在时恢复登记。归档保留目录和内容。
 
 ## 设备管理
 

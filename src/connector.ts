@@ -1,4 +1,4 @@
-import { lifecycle, type ProjectStorageFactory } from './projects.ts';
+import { lifecycle } from './projects.ts';
 import { readConnectorRequest, readPreviewFrame } from './connector-request.ts';
 import { deviceIdentity, savedRegistration, waitForDeviceIdentity } from './daemon-config.ts';
 import { pairConnector } from './pair-connector.ts';
@@ -8,7 +8,7 @@ import { WebSocket } from 'ws';
 import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
 import { deviceFileCapabilities, registeredFileReader, streamHostProjectFile } from './device-files.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { deviceCommand, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { commands, deviceCommands, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 import { proxyPreview } from './preview-stream.ts';
 import { performProjectOperation } from './project-operation.ts';
 import { Problem } from './management.ts';
@@ -105,8 +105,7 @@ export async function launchExec(
   if (socket.readyState === WebSocket.OPEN) socket.send(String(code));
 }
 
-export async function connect(file: string, mode = 'host') {
-  if (!['host', 'cellbox'].includes(mode)) throw new Error('Expected host or cellbox driver');
+export async function connect(file: string) {
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
     let config;
@@ -147,17 +146,13 @@ export async function connect(file: string, mode = 'host') {
     if (!reload) return initial;
     return projects(readConfig());
   };
-  if (mode === 'cellbox') {
-    const { cellbox } = await import('./drivers/cellbox.ts');
-    return runConnector(device, connection.credential, cellbox(device, file, load));
-  }
-  return runConnector(device, connection.credential, host(load, config.previewPorts));
+  return runConnector(device, connection.credential, host(load, config.previewPorts, commands(config.commands ?? [])));
 }
 
 export async function runConnector(
   device: string,
   credential: string,
-  driver: Driver & { projectStorage?: ProjectStorageFactory },
+  driver: Driver,
   {
     interval = 1000,
     connection: remote,
@@ -166,7 +161,7 @@ export async function runConnector(
   // The daemon owns the driver and its lifecycle store when it embeds a connection.
   const dir = remote ? undefined : process.env.COCELL_PROJECT_DIR;
   const preview = driver.preview;
-  const managed = dir ? await lifecycle(device, driver, dir, driver.projectStorage) : undefined;
+  const managed = dir ? await lifecycle(device, driver, dir) : undefined;
   if (managed) driver = managed;
   let stopping = false;
   let control: WebSocket;
@@ -176,6 +171,11 @@ export async function runConnector(
     const connection = dial('/register/' + device, credential, remote);
     control = connection;
     let projects = new Map<string, Project>();
+    let paths = new Map<string, string>();
+    let advertiseDeviceCommands = false;
+    connection.once('upgrade', (response) => {
+      advertiseDeviceCommands = response.headers['x-cocell-device-commands'] === '1';
+    });
     const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
     const hostReads = new Map<WebSocket, {
       project: Project; reader: string; controller: AbortController;
@@ -187,8 +187,9 @@ export async function runConnector(
         const items = await driver.list();
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
+        paths = deviceCommands(items, driver.deviceCommands);
         for (const [socket, { command, path }] of deviceExecs) {
-          if (deviceCommand(items, command) !== path) socket.close(1008, 'Device command changed');
+          if (paths.get(command) !== path) socket.close(1008, 'Device command changed');
         }
         for (const { project, reader, controller } of hostReads.values()) {
           const current = projects.get(project.name);
@@ -198,19 +199,19 @@ export async function runConnector(
               (status && status !== 'active' && status !== 'completed'))
             controller.abort(new Problem(409, 'Project unavailable'));
         }
-        const registration = JSON.stringify(
-          items.map((item) => {
-            const files = deviceFileCapabilities(driver, item);
-            const ports = preview?.ports(item);
-            return {
-              name: item.name,
-              cwd: item.cwd,
-              commands: [...item.commands.keys()],
-              lifecycle: item.lifecycle,
-              capabilities: files || ports ? { ...files, ports } : undefined,
-            };
-          }),
-        );
+        const snapshot = items.map((item) => {
+          const files = deviceFileCapabilities(driver, item);
+          const ports = preview?.ports(item);
+          return {
+            name: item.name,
+            cwd: item.cwd,
+            commands: [...item.commands.keys()],
+            lifecycle: item.lifecycle,
+            capabilities: files || ports ? { ...files, ports } : undefined,
+          };
+        });
+        const registration = JSON.stringify(advertiseDeviceCommands
+          ? { projects: snapshot, commands: [...paths.keys()] } : snapshot);
         if (last !== registration) connection.send(registration);
         last = registration;
       } catch (error) {
@@ -256,7 +257,7 @@ export async function runConnector(
         }
         if (request.kind === 'exec') {
           if (request.project === deviceExecTarget) {
-            const path = deviceCommand(projects.values(), request.command);
+            const path = paths.get(request.command);
             if (!path) return socket.close(1008, 'Device command unavailable or mapped to different paths');
             deviceExecs.set(socket, { command: request.command, path });
             return void launchExec(socket, driver, undefined, path, text);
