@@ -7,7 +7,8 @@
     "dist/client.d.ts",
     "dist/transport.d.ts",
     "dist/drivers/*.js",
-    "sql/*.sql"
+    "sql/*.sql",
+    "skills/cocell/"
   ],
   "private": true,
   "type": "module",

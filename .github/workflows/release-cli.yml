@@ -1,0 +1,76 @@
+name: CoCell CLI CI
+
+on:
+  push:
+    branches:
+      - master
+
+concurrency:
+  group: cocell-cli-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Build and pack the CLI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          mkdir -p "$RUNNER_TEMP/cocell-release"
+          archive=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/cocell-release")
+          cd "$RUNNER_TEMP/cocell-release"
+          mv "$archive" cocell-cli.tgz
+          sha256sum cocell-cli.tgz > cocell-cli.tgz.sha256
+
+      - name: Check the installable package
+        run: |
+          cd "$(mktemp -d "$RUNNER_TEMP/cocell-install.XXXXXX")"
+          npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP/cocell-release/cocell-cli.tgz"
+          node_modules/.bin/cocell --version
+          node_modules/.bin/cocelld --help
+          node --input-type=module -e 'await import("@cocell/cli/api")'
+          test -s node_modules/@cocell/cli/skills/cocell/SKILL.md
+          test -s node_modules/@cocell/cli/sql/schema.sql
+          test -s node_modules/@cocell/cli/sql/device-pairings.sql
+
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cocell-cli-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cocell-release/
+          if-no-files-found: error
+
+      - name: Publish the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="cli-$GITHUB_SHA"
+          assets="$RUNNER_TEMP/cocell-release"
+          if published_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            grep -Fxq cocell-cli.tgz <<< "$published_assets"
+            grep -Fxq cocell-cli.tgz.sha256 <<< "$published_assets"
+          else
+            gh release create "$tag" "$assets/cocell-cli.tgz" "$assets/cocell-cli.tgz.sha256" \
+              --target "$GITHUB_SHA" --title "CoCell CLI ${GITHUB_SHA:0:12}" --generate-notes --latest=false
+          fi
+
+          master_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')
+          if [ "$master_sha" = "$GITHUB_SHA" ]; then
+            gh release edit "$tag" --latest
+          fi
