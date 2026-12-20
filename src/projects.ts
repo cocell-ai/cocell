@@ -85,11 +85,13 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
         delete p.job;
         delete p.archived;
         delete p.completedAt;
+      } else if (action === 'archive') {
+        delete p.failed;
+        delete p.job;
+        p.archived = true;
       } else {
         if (p.job || p.failed || p.archived) throw busy();
-        if (action === 'complete') p.completedAt ??= Date.now();
-        else if (action === 'archive' && p.completedAt != null && !counts.has(name)) p.archived = true;
-        else throw busy();
+        p.completedAt ??= Date.now();
       }
     }
     try {
@@ -162,7 +164,7 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
         throw new DriverError('Project name already exists in lifecycle storage');
       for (const p of records.values()) {
         if (!p.archived && !p.job && !p.failed && p.completedAt != null &&
-            Date.now() - p.completedAt >= day && !counts.has(p.name) &&
+            Date.now() - p.completedAt >= day &&
             (p.managed || current(p.name)?.cwd === p.cwd)) {
           const archived = { ...p, archived: true };
           state.save(archived);
