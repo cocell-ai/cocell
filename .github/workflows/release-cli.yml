@@ -4,8 +4,10 @@ on:
   push:
     branches:
       - master
-    tags:
-      - 'v[0-9]*'
+
+concurrency:
+  group: cocell-cli-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -28,22 +30,18 @@ jobs:
 
       - name: Build and pack the CLI
         run: |
-          version=$(node -p "require('./package.json').version")
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "Release tag must match package.json version v$version" >&2
-            exit 1
-          fi
           pnpm install --frozen-lockfile
           pnpm build
           mkdir -p "$RUNNER_TEMP/cocell-release"
           archive=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/cocell-release")
           cd "$RUNNER_TEMP/cocell-release"
-          sha256sum "$archive" > "$archive.sha256"
+          mv "$archive" cocell-cli.tgz
+          sha256sum cocell-cli.tgz > cocell-cli.tgz.sha256
 
       - name: Check the installable package
         run: |
           cd "$(mktemp -d "$RUNNER_TEMP/cocell-install.XXXXXX")"
-          npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP"/cocell-release/*.tgz
+          npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP/cocell-release/cocell-cli.tgz"
           node_modules/.bin/cocell --version
           node_modules/.bin/cocelld --help
           node --input-type=module -e 'await import("@cocell/cli/api")'
@@ -59,9 +57,20 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the release assets
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/cocell-release/* \
-            --verify-tag --generate-notes
+          tag="cli-$GITHUB_SHA"
+          assets="$RUNNER_TEMP/cocell-release"
+          if published_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            grep -Fxq cocell-cli.tgz <<< "$published_assets"
+            grep -Fxq cocell-cli.tgz.sha256 <<< "$published_assets"
+          else
+            gh release create "$tag" "$assets/cocell-cli.tgz" "$assets/cocell-cli.tgz.sha256" \
+              --target "$GITHUB_SHA" --title "CoCell CLI ${GITHUB_SHA:0:12}" --generate-notes --latest=false
+          fi
+
+          master_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')
+          if [ "$master_sha" = "$GITHUB_SHA" ]; then
+            gh release edit "$tag" --latest
+          fi
