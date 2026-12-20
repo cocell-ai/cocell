@@ -36,15 +36,14 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
           typeof entry[1] === 'string' && isAbsolute(entry[1])) ||
         (p.job !== undefined && !['create', 'archive', 'restore'].includes(p.job)))
       throw Error('Invalid project manifest');
-    return p;
+    // Legacy records can contain commands inherited from a registration template.
+    return { ...p, commands: [] };
   });
   const { records } = state;
   const counts = new Map<string, number>();
   let closing = false;
   let registered: Project[] = [];
   const current = (name: string) => registered.find((p) => p.name === name);
-  const template = process.env.COCELL_PROJECT_TEMPLATE;
-
   function accessible(p: ProjectState) {
     try {
       return statSync(p.cwd).isDirectory() && realpathSync(p.cwd) === p.cwd;
@@ -53,12 +52,10 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
     }
   }
 
-  function view(p: ProjectState): Project & { lifecycle: ProjectLifecycle } {
+  function projectLifecycle(p: ProjectState): ProjectLifecycle {
     const status = p.failed ? 'failed' : p.job ? 'pending' : p.archived ? 'archived'
       : p.completedAt != null ? 'completed' : 'active';
-    return { name: p.name, cwd: p.cwd, commands: new Map(p.commands), lifecycle: {
-      status, completedAt: p.completedAt ?? null, managed: p.managed,
-    } };
+    return { status, completedAt: p.completedAt ?? null, managed: p.managed };
   }
 
   function change({ action, project: name }: ProjectOperation): ProjectLifecycle {
@@ -67,22 +64,20 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
     let p = records.get(name);
     let created: { path: string; dev: bigint; ino: bigint } | undefined;
     if (action === 'create') {
-      const source = current(template ?? '');
       const cwd = join(data, name);
       if (existing || p || existsSync(cwd) || !/^[a-z0-9](?:[a-z0-9-]{0,42}[a-z0-9])?$/.test(name))
         throw busy();
-      if (template && !source) throw new DriverError('Unknown COCELL_PROJECT_TEMPLATE');
       const currentData = lstatSync(data, { bigint: true });
       if (!currentData.isDirectory() || currentData.dev !== dataStat.dev || currentData.ino !== dataStat.ino ||
           realpathSync(data) !== data) throw busy();
       mkdirSync(cwd, { mode: 0o700 });
       const directory = lstatSync(cwd, { bigint: true });
       created = { path: cwd, dev: directory.dev, ino: directory.ino };
-      p = { name, cwd: realpathSync(cwd), commands: source ? [...source.commands] : [['pwd', '/bin/pwd']], managed: true };
+      p = { name, cwd: realpathSync(cwd), commands: [], managed: true };
     } else {
       if (p && !p.managed && existing && existing.cwd !== p.cwd) p = undefined;
       if (p) p = { ...p };
-      else if (existing) p = { name, cwd: existing.cwd, commands: [...existing.commands], managed: false };
+      else if (existing) p = { name, cwd: existing.cwd, commands: [], managed: false };
       if (!p || (!p.managed && existing?.cwd !== p.cwd)) throw busy();
       if (action === 'restore') {
         if (!accessible(p)) throw new DriverError('Project directory unavailable');
@@ -112,7 +107,7 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
       throw error;
     }
     records.set(name, p);
-    return view(p).lifecycle;
+    return projectLifecycle(p);
   }
 
   async function occupy<T>(project: Project, run: () => Promise<T>) {
@@ -176,14 +171,14 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
       }
       const items = registered.map((p) => {
         const record = records.get(p.name);
-        if (record && record.cwd === p.cwd) return { ...p, lifecycle: view(record).lifecycle };
+        if (record && record.cwd === p.cwd) return { ...p, lifecycle: projectLifecycle(record) };
         return { ...p, lifecycle: { status: 'active' as const, managed: false, completedAt: null } };
       });
       for (const p of records.values()) {
         if (p.managed) {
-          const item = view(p);
-          if (!accessible(p) && !p.archived) item.lifecycle.status = 'failed';
-          items.push(item);
+          const lifecycle = projectLifecycle(p);
+          if (!accessible(p) && !p.archived) lifecycle.status = 'failed';
+          items.push({ name: p.name, cwd: p.cwd, commands: new Map([['pwd', '/bin/pwd']]), lifecycle });
         }
       }
       return items;

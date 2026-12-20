@@ -67,7 +67,7 @@ cocell project create|inspect|complete|archive|restore DEVICE/NAME
 Normal devices manage their own projects. Admin devices and Web credentials can manage all.
 Use local/NAME for the Host Connector on this machine.
 Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
-Use COCELL_PROJECT_TEMPLATE to inherit an existing project's commands (default pwd).
+Managed projects use the built-in pwd alias and the device's configured commands.
 Completion archives idle projects after 24 hours. Archive runs early after completion.
 Archive changes registration status and retains project files. Restore requires the directory to exist.
 

@@ -7,7 +7,7 @@ import { launchExec } from './connector.ts';
 import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import { configuredDeviceCommands, registeredProjects, registerProject, unregisterProject } from './device.ts';
 import { readHostProjectFile, hostFileReader } from './device-files.ts';
-import { deviceCommands, type Project } from './drivers/driver.ts';
+import { deviceCommands, projectCommand, type Project } from './drivers/driver.ts';
 import { host } from './drivers/host.ts';
 import { Problem, projectOperationValue, type ProjectFile } from './management.ts';
 import type { ServiceRoute } from './preview-http.ts';
@@ -124,7 +124,7 @@ export async function daemonLocal(previewPorts?: boolean) {
     async prepareExec(_device: string, name: string, command: string) {
       const project = name === deviceExecTarget ? undefined : await find(name);
       if (!project) await projects();
-      const path = project ? project.commands.get(command) ?? command : commands.get(command);
+      const path = project ? projectCommand(project, command, driver.deviceCommands) : commands.get(command);
       if (!path) throw new Problem(409, 'Device command unavailable or mapped to different paths');
       return (socket: WebSocket) => {
         if (!project) {
