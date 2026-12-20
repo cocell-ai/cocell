@@ -8,7 +8,7 @@ import { WebSocket } from 'ws';
 import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
 import { deviceFileCapabilities, hostFileReader, streamHostProjectFile } from './device-files.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { commands, deviceCommands, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { commands, deviceCommands, projectCommand, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
 import { proxyPreview } from './preview-stream.ts';
 import { performProjectOperation } from './project-operation.ts';
 
@@ -252,7 +252,7 @@ export async function runConnector(
           }
           const project = projects.get(request.project);
           if (!project) return socket.close(1008, 'Project unavailable');
-          const command = project.commands.get(request.command) ?? request.command;
+          const command = projectCommand(project, request.command, driver.deviceCommands);
           return void launchExec(socket, driver, project, command, text);
         }
         const input = readPreviewFrame(text, request);

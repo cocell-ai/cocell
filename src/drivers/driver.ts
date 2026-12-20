@@ -42,6 +42,10 @@ export interface Driver {
   changeProject?(operation: ProjectOperation): ProjectLifecycle;
 }
 
+export function projectCommand(project: Project, name: string, configured?: ReadonlyMap<string, string>) {
+  return project.commands.get(name) ?? (project.lifecycle?.managed ? configured?.get(name) : undefined) ?? name;
+}
+
 export function deviceCommands(projects: Iterable<Project>, configured?: ReadonlyMap<string, string>) {
   const paths = new Map<string, string>();
   const conflicts = new Set<string>();
