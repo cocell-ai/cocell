@@ -4,25 +4,18 @@
 {{- fail "Set connector.device to a valid CoCell name" }}
 {{- end }}
 {{- if not $c.projects }}{{ fail "Set connector.projects" }}{{ end }}
-{{- $commands := list (dict "name" "shared-codex-acp" "path" "/usr/local/bin/shared-codex-acp") (dict "name" "shared-claude-agent-acp" "path" "/usr/local/bin/shared-claude-agent-acp") }}
+
 {{- $seen := dict (printf "claim/%s" (required "Set connector.homeClaim" $c.homeClaim)) true }}
-{{- if $c.tools.policyConfigMap }}
-  {{- $claim := required "Set connector.tools.credentialsClaim" $c.tools.credentialsClaim }}
-  {{- if eq $claim $c.homeClaim }}{{ fail "Use a dedicated credentials claim" }}{{ end }}
-  {{- $_ := set $seen (printf "claim/%s" $claim) true }}
-{{- else if $c.tools.credentialsClaim }}
-  {{- fail "Set connector.tools.policyConfigMap" }}
-{{- end }}
 {{- $projects := list }}
 {{- range $p := $c.projects }}
-  {{- range $key := list "name" "box" "volumeId" "claim" }}
+  {{- range $key := list "name" "claim" }}
     {{- $value := required (printf "Missing project %s" $key) (get $p $key) }}
     {{- if not (regexMatch "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$" $value) }}{{ fail (printf "Invalid project %s" $key) }}{{ end }}
     {{- $k := printf "%s/%s" $key $value }}
     {{- if hasKey $seen $k }}{{ fail (printf "Duplicate project %s" $key) }}{{ end }}
     {{- $_ := set $seen $k true }}
   {{- end }}
-  {{- $projects = append $projects (dict "name" $p.name "cwd" (printf "/projects/%s" $p.name) "commands" $commands "sandbox" (dict "box" $p.box "volumeId" $p.volumeId)) }}
+  {{- $projects = append $projects (dict "name" $p.name "cwd" (printf "/projects/%s" $p.name) "commands" ($p.commands | default list)) }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

@@ -2,7 +2,6 @@ import { closeSync, lstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPrivate } from './config.ts';
 import { validName } from './transport.ts';
-import type { Snapshot } from './drivers/archive.ts';
 
 export type Job = 'create' | 'archive' | 'restore';
 export type ProjectState = {
@@ -16,7 +15,7 @@ export type ProjectState = {
   archived?: boolean;
   job?: Job;
   failed?: boolean;
-  snapshot?: Snapshot;
+  snapshot?: unknown;
 };
 
 function privateDatabase(path: string) {
@@ -102,7 +101,7 @@ export async function openProjectState(
       db.prepare('INSERT INTO lifecycle VALUES (1, ?, ?)').run(ownerDevice, archives);
     }
     db.exec('COMMIT');
-    return { records, save, close: () => db.close() };
+    return { records, save, remove: (name: string) => db.prepare('DELETE FROM projects WHERE name = ?').run(name), close: () => db.close() };
   } catch (error) {
     try {
       if (db.isTransaction) db.exec('ROLLBACK');

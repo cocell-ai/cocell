@@ -69,7 +69,7 @@ type ProjectOperations = {
 };
 
 type Operations = ProjectOperations & {
-  online(id: string): boolean;
+  deviceStatus(id: string): { online: boolean; commands?: string[] };
   change(id: string, change: Change): Promise<unknown>;
 };
 
@@ -153,7 +153,7 @@ export async function management(
   if (resource !== 'devices') throw missing;
   if (method === 'GET' && count === 2) {
     const rows = await store.devices(scopeId);
-    return rows.map((d) => ({ ...d, online: ops.online(d.id) }));
+    return rows.map((d) => ({ ...d, ...ops.deviceStatus(d.id) }));
   }
   if (actor.role !== 'admin') throw new Problem(403, 'Admin required');
   const create = method === 'POST' && count === 2;

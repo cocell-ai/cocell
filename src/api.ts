@@ -108,7 +108,7 @@ export interface DeviceRecord {
   lastSeenAt: string | null;
   revokedAt: string | null;
 }
-export type DeviceInfo = DeviceRecord & { online: boolean };
+export type DeviceInfo = DeviceRecord & { online: boolean; commands?: string[] };
 export interface ProjectLifecycle {
   status: 'active' | 'completed' | 'archived' | 'pending' | 'failed';
   managed: boolean;

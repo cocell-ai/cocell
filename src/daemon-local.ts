@@ -5,9 +5,9 @@ import type { ClientIdentity, DeviceInfo, ProjectInfo } from './api.ts';
 import { configDir } from './config.ts';
 import { launchExec } from './connector.ts';
 import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
-import { managedProjects, registerProject, unregisterProject } from './device.ts';
+import { configuredDeviceCommands, registeredProjects, registerProject, unregisterProject } from './device.ts';
 import { readHostProjectFile, registeredFileReader } from './device-files.ts';
-import { deviceCommand, type Project } from './drivers/driver.ts';
+import { deviceCommands, type Project } from './drivers/driver.ts';
 import { host } from './drivers/host.ts';
 import { Problem, projectOperationValue, type ProjectFile } from './management.ts';
 import type { ServiceRoute } from './preview-http.ts';
@@ -17,12 +17,13 @@ import { lifecycle } from './projects.ts';
 import { deviceExecTarget } from './transport.ts';
 
 export async function daemonLocal(previewPorts?: boolean) {
-  const driver = await lifecycle(undefined, host(managedProjects(), previewPorts),
+  const driver = await lifecycle(undefined, host(registeredProjects(), previewPorts, configuredDeviceCommands()),
     process.env.COCELL_PROJECT_DIR ?? join(configDir, 'lifecycle'));
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;
   const streams = new Set<{ project: Project; permits(project: Project): boolean; cancel(reason: Problem): void }>();
+  let commands = new Map<string, string>();
   const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
 
   function previewAvailable(project: Project) {
@@ -40,8 +41,9 @@ export async function daemonLocal(previewPorts?: boolean) {
 
   function projects() {
     return (refresh ??= driver.list().then((items) => {
+      commands = deviceCommands(items, driver.deviceCommands);
       for (const [socket, { command, path }] of deviceExecs) {
-        if (deviceCommand(items, command) !== path) socket.close(1008, 'Device command changed');
+        if (commands.get(command) !== path) socket.close(1008, 'Device command changed');
       }
       for (const stream of streams) {
         const current = items.find((item) => item.name === stream.project.name);
@@ -113,12 +115,18 @@ export async function daemonLocal(previewPorts?: boolean) {
       driver.close();
     },
     registerProject,
-    unregisterProject,
+    unregisterProject(name: unknown) {
+      if (typeof name === 'string' && driver.unregisterProject(name)) return;
+      unregisterProject(name);
+      if (typeof name === 'string') driver.forgetRegistration(name);
+    },
     identity(): ClientIdentity {
       return { kind: 'device', id: 'local', role: 'admin' };
     },
-    deviceInfo(): DeviceInfo {
-      return { id: 'local', role: 'admin', online: true, createdAt: startedAt, lastSeenAt: startedAt, revokedAt: null };
+    async deviceInfo(): Promise<DeviceInfo> {
+      await projects();
+      return { id: 'local', role: 'admin', online: true, commands: [...commands.keys()],
+        createdAt: startedAt, lastSeenAt: startedAt, revokedAt: null };
     },
     async listProjects() {
       return (await projects()).map(describe);
@@ -134,9 +142,8 @@ export async function daemonLocal(previewPorts?: boolean) {
     service,
     async prepareExec(_device: string, name: string, command: string) {
       const project = name === deviceExecTarget ? undefined : await find(name);
-      const path = project
-        ? project.commands.get(command) ?? command
-        : deviceCommand(await projects(), command);
+      if (!project) await projects();
+      const path = project ? project.commands.get(command) ?? command : commands.get(command);
       if (!path) throw new Problem(409, 'Device command unavailable or mapped to different paths');
       return (socket: WebSocket) => {
         if (!project) {

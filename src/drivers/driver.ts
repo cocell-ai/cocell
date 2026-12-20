@@ -27,6 +27,7 @@ export interface IO {
 export interface Driver {
   supportsPty?: boolean;
   localFiles?: true;
+  deviceCommands?: ReadonlyMap<string, string>;
   preview?: {
     ports(project: Project): true | undefined;
     service(project: Project, port: number, path: string): PreviewTarget | undefined;
@@ -37,17 +38,20 @@ export interface Driver {
   changeProject?(operation: ProjectOperation): ProjectLifecycle;
 }
 
-export function deviceCommand(projects: Iterable<Project>, command: string) {
-  let path: string | undefined;
+export function deviceCommands(projects: Iterable<Project>, configured?: ReadonlyMap<string, string>) {
+  const paths = new Map<string, string>();
+  const conflicts = new Set<string>();
   for (const project of projects) {
     const status = project.lifecycle?.status;
     if (status && status !== 'active' && status !== 'completed') continue;
-    const registered = project.commands.get(command);
-    if (!registered) continue;
-    if (path !== undefined && registered !== path) return;
-    path = registered;
+    for (const [name, path] of project.commands) {
+      if (paths.has(name) && paths.get(name) !== path) conflicts.add(name);
+      paths.set(name, path);
+    }
   }
-  return path;
+  for (const name of conflicts) paths.delete(name);
+  for (const [name, path] of configured ?? []) paths.set(name, path);
+  return paths;
 }
 
 export function commands(items: unknown) {
