@@ -10,10 +10,10 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { daemonApi } from './api.ts';
-import { configDir, createPrivate, deviceFile, clientSettings, readPrivate, writePrivate } from './config.ts';
+import { configDir, createPrivate, deviceFile, clientSettings, readPrivate, systemConfigDir, writePrivate } from './config.ts';
 import { deviceIdentity, serverOrigin, waitForDeviceIdentity } from './daemon-config.ts';
 import { pairConnector } from './pair-connector.ts';
 import { runConnector } from './connector.ts';
@@ -142,7 +142,7 @@ function userService(service: string, description: string, command: string, prep
     throw new Error(
       'Background mode requires Linux user systemd. Use foreground connect on other systems.',
     );
-  const unit = join(dirname(configDir), 'systemd/user', service);
+  const unit = join(systemConfigDir, 'systemd/user', service);
   const contents = `[Unit]
 Description=${description}
 

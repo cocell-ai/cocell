@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { validName } from './transport.ts';
 import { DriverError, type Driver, type Project } from './drivers/driver.ts';
 import { openProjectState, type ProjectState } from './project-state.ts';
@@ -9,7 +9,7 @@ import type { ProjectOperation } from './project-operation.ts';
 const day = 86400000;
 const busy = () => new DriverError('Project busy or unavailable');
 
-export async function lifecycle(device: string | undefined, base: Driver, dir: string): Promise<Driver & {
+export async function lifecycle(device: string | undefined, base: Driver, dir: string, workspaces = join(dir, 'workspaces')): Promise<Driver & {
   close(): void;
   unregisterProject(name: string): boolean;
   forgetRegistration(name: string): void;
@@ -20,7 +20,8 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
   const stat = statSync(root);
   if (stat.mode & 0o077 || stat.uid !== process.getuid?.())
     throw Error('Use an owner-only lifecycle directory (0700)');
-  const data = join(root, 'workspaces');
+  if (!isAbsolute(workspaces)) throw Error('COCELL_WORKSPACES_DIR must be an absolute path');
+  const data = resolve(workspaces);
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const dataStat = lstatSync(data, { bigint: true });
   if (!dataStat.isDirectory() || realpathSync(data) !== data ||

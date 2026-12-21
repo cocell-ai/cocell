@@ -15,7 +15,14 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parseEnv } from 'node:util';
 
-export const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cocell');
+const legacyDir = process.env.XDG_CONFIG_HOME && join(process.env.XDG_CONFIG_HOME, 'cocell');
+const home = join(homedir(), '.cocell');
+export const systemConfigDir = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+export const configDir = legacyDir || join(home, 'config');
+export const runDir = legacyDir || join(home, 'run');
+export const lifecycleDir = process.env.COCELL_PROJECT_DIR ?? (legacyDir ? join(legacyDir, 'lifecycle') : join(home, 'data'));
+export const workspacesDir = process.env.COCELL_WORKSPACES_DIR ??
+  (legacyDir || process.env.COCELL_PROJECT_DIR ? join(lifecycleDir, 'workspaces') : join(home, 'workspaces'));
 export const deviceFile = join(configDir, 'device.json');
 
 export function readPrivate(file: string) {
