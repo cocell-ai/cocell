@@ -2,6 +2,7 @@ import { lifecycle } from './projects.ts';
 import { readConnectorRequest, readPreviewFrame } from './connector-request.ts';
 import { deviceIdentity, savedRegistration, waitForDeviceIdentity } from './daemon-config.ts';
 import { pairConnector } from './pair-connector.ts';
+import { lifecycleDir, workspacesDir } from './config.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
@@ -158,9 +159,9 @@ export async function runConnector(
   }: { interval?: number; connection?: RemoteConnection } = {},
 ) {
   // The daemon owns the driver and its lifecycle store when it embeds a connection.
-  const dir = remote ? undefined : process.env.COCELL_PROJECT_DIR;
   const preview = driver.preview;
-  const managed = dir ? await lifecycle(device, driver, dir) : undefined;
+  const managed = !remote && (process.env.COCELL_PROJECT_DIR || process.env.COCELL_WORKSPACES_DIR)
+    ? await lifecycle(device, driver, lifecycleDir, workspacesDir) : undefined;
   if (managed) driver = managed;
   let stopping = false;
   let control: WebSocket;

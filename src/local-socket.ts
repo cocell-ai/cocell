@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { configDir } from './config.ts';
+import { runDir } from './config.ts';
 
 export function statPath(path: string) {
   try {
@@ -11,13 +11,13 @@ export function statPath(path: string) {
 }
 
 export function localSocketPath(create = false) {
-  if (!isAbsolute(configDir)) throw Error('The Local Connector config directory must be absolute');
-  if (create) mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const dir = statPath(configDir);
+  if (!isAbsolute(runDir)) throw Error('The Local Connector runtime directory must be absolute');
+  if (create) mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const dir = statPath(runDir);
   if (!dir) throw Error('Local daemon is offline. Start cocelld.');
   if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o777) !== 0o700)
-    throw Error('Use an owner-only Local Connector config directory (0700)');
-  return join(configDir, 'connector.sock');
+    throw Error('Use an owner-only Local Connector runtime directory (0700)');
+  return join(runDir, 'connector.sock');
 }
 
 export function localClientSocket() {

@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { WebSocket } from 'ws';
 import type { ClientIdentity, DeviceInfo, ProjectInfo } from './api.ts';
-import { configDir } from './config.ts';
+import { lifecycleDir, workspacesDir } from './config.ts';
 import { launchExec } from './connector.ts';
 import { proxyDaemonService, type PreviewExchange } from './daemon-preview.ts';
 import { configuredDeviceCommands, registeredProjects, registerProject, unregisterProject } from './device.ts';
@@ -18,7 +17,7 @@ import { deviceExecTarget } from './transport.ts';
 
 export async function daemonLocal(previewPorts?: boolean) {
   const driver = await lifecycle(undefined, host(registeredProjects(), previewPorts, configuredDeviceCommands()),
-    process.env.COCELL_PROJECT_DIR ?? join(configDir, 'lifecycle'));
+    lifecycleDir, workspacesDir);
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;

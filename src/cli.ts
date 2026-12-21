@@ -66,7 +66,7 @@ cocell project create|inspect|complete|archive|restore DEVICE/NAME
 
 Normal devices manage their own projects. Admin devices and Web credentials can manage all.
 Use local/NAME for the Host Connector on this machine.
-Set COCELL_PROJECT_DIR to an absolute, private persistent directory on the Connector.
+Managed workspaces default to ~/.cocell/workspaces. Set COCELL_WORKSPACES_DIR to an absolute, private directory for new projects.
 Managed projects use the built-in pwd alias and the device's configured commands.
 Completed projects archive automatically after 24 hours. Use archive to archive immediately.
 Archive changes registration status and retains project files. Restore requires the directory to exist.

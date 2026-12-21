@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, linkSync, lstatSync, unlinkSync, type Stats } from 'node:fs';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { once } from 'node:events';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { ApiError, type ProjectInfo, type ProjectLifecycle } from './api.ts';
-import { configDir } from './config.ts';
 import type { savedRegistration } from './daemon-config.ts';
 import { daemonLocal } from './daemon-local.ts';
 import type { PreviewExchange } from './daemon-preview.ts';
@@ -38,7 +37,7 @@ export async function startDaemon(options: {
   if (statPath(path)) throw occupied();
 
   const local = await daemonLocal(registration?.previewPorts);
-  const privatePath = join(configDir, '.sock-' + randomUUID().slice(-8));
+  const privatePath = join(dirname(path), '.sock-' + randomUUID().slice(-8));
   const services = new AbortController();
   let stopping = false;
   function isLocal(target: string) {
