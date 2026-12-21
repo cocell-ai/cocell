@@ -37,11 +37,16 @@ export async function openProjectState(
 ) {
   const { DatabaseSync } = await import('node:sqlite');
   const path = join(root, 'projects.sqlite');
+  const lockPath = join(root, 'projects-owner.sqlite');
   privateDatabase(path);
+  privateDatabase(lockPath);
   const db = new DatabaseSync(path);
+  let lock: InstanceType<typeof DatabaseSync> | undefined;
   try {
-    // The Connector keeps an in-memory view, so the connection owns this database until shutdown.
-    db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE');
+    // Serialize Connector ownership without locking out device-local readers and writers.
+    const ownerLock = lock = new DatabaseSync(lockPath);
+    ownerLock.exec('BEGIN EXCLUSIVE');
+    db.exec('PRAGMA busy_timeout = 1500; BEGIN IMMEDIATE');
     db.exec(`
       CREATE TABLE IF NOT EXISTS lifecycle (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -101,12 +106,21 @@ export async function openProjectState(
       db.prepare('INSERT INTO lifecycle VALUES (1, ?, ?)').run(ownerDevice, archives);
     }
     db.exec('COMMIT');
-    return { records, save, remove: (name: string) => db.prepare('DELETE FROM projects WHERE name = ?').run(name), close: () => db.close() };
+    return {
+      records,
+      save,
+      remove: (name: string) => db.prepare('DELETE FROM projects WHERE name = ?').run(name),
+      close() {
+        try { db.close(); }
+        finally { ownerLock.close(); }
+      },
+    };
   } catch (error) {
     try {
       if (db.isTransaction) db.exec('ROLLBACK');
     } finally {
-      db.close();
+      try { db.close(); }
+      finally { lock?.close(); }
     }
     if ((error as { errcode?: number }).errcode === 5)
       throw Error('Lifecycle directory is already in use by another Connector');
