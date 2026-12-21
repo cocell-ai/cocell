@@ -14,13 +14,6 @@ export function validProjectFilePath(path: unknown, download: boolean): path is 
   return relative ? !relative.split('/').some((part) => !part || part === '.' || part === '..') : !download;
 }
 
-export function relativeProjectFilePath(path: string, root: string) {
-  if (!path.startsWith('/')) return path;
-  if (path === root) return '';
-  const prefix = root.endsWith('/') ? root : root + '/';
-  if (path.startsWith(prefix)) return path.slice(prefix.length);
-}
-
 export function attachment(path: string) {
   return "attachment; filename*=UTF-8''" + encodeURIComponent(path.split('/').at(-1)!).replace(
     /[!'()*]/g, (value) => '%' + value.charCodeAt(0).toString(16).toUpperCase(),

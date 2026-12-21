@@ -226,7 +226,7 @@ test('Host file preview works through the local daemon and standalone Connector'
     assert.deepEqual(describe.commands, ['pwd']);
     assert.equal(describe.capabilities.files, true);
     const root = JSON.parse((await get(target, 'files', workspace)).body);
-    assert.deepEqual(root.map((item) => item.name).sort(), ['crowded', 'hardlink', 'link-dir', 'link-file', 'nested']);
+    assert.deepEqual(root.map((item) => item.name).sort(), ['crowded', 'hardlink', 'link-dir', 'link-file', 'nested', 'symlink']);
     assert.equal(root.find((item) => item.name === 'nested').directory, true);
     const files = await get(target, 'files', 'nested');
     assert.deepEqual(JSON.parse(files.body).sort((a, b) => a.name.localeCompare(b.name)), [
@@ -267,8 +267,12 @@ test('Host file preview works through the local daemon and standalone Connector'
     assert.equal((await get(target, 'files/content', 'hardlink')).body.toString(), 'outside');
     for (const path of ['link-file', 'link-dir/readme.md'])
       assert.equal((await get(target, 'files/content', path)).body.toString(), markdown);
-    for (const path of [outside, 'symlink', 'fifo'])
-      assert.equal((await get(target, 'files/content', path)).status, 404, path);
+    for (const path of [outside, 'symlink']) {
+      const external = await get(target, 'files/content', path);
+      assert.equal(external.status, 200);
+      assert.equal(external.body.toString(), 'outside');
+    }
+    assert.equal((await get(target, 'files/content', 'fifo')).status, 404);
     assert.deepEqual(JSON.parse((await get(target, 'files', 'link-dir')).body), JSON.parse(files.body));
     assert.equal((await get(target, 'files/content', '../outside')).status, 400);
     assert.equal(JSON.parse((await get(target, 'files', 'crowded')).body).length, 4001);

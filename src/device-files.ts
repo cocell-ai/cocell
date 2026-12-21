@@ -5,7 +5,7 @@ import { WebSocket } from 'ws';
 import type { Driver, Project } from './drivers/driver.ts';
 import { Problem, type ProjectFile } from './management.ts';
 import { sendBytes } from './preview-stream.ts';
-import { relativeProjectFilePath, validProjectFilePath, projectFileTimeout,
+import { validProjectFilePath, projectFileTimeout,
   type ProjectFileOutput } from './project-files.ts';
 
 export function hostFileReader(driver: Driver, project: Project) {
@@ -23,14 +23,12 @@ export async function readHostProjectFile(driver: Driver, project: Project, file
   const reader = hostFileReader(driver, project);
   if (!reader) throw new Problem(409, 'Project file access unavailable');
   if (!validProjectFilePath(file.path, file.download)) throw new Problem(400, 'Invalid project file path');
-  const path = relativeProjectFilePath(file.path, project.cwd);
-  if (path === undefined || (file.download && !path)) throw new Problem(404, 'File unavailable');
   signal.throwIfAborted();
   const deadline = new AbortController();
   const transfer = AbortSignal.any([signal, deadline.signal]);
   const timer = setTimeout(() => deadline.abort(new Problem(504, 'File read timed out')), projectFileTimeout);
   try {
-    await reader(project, path, file.download, headers, {
+    await reader(project, file.path, file.download, headers, {
       start(status, headers) {
         clearTimeout(timer);
         transfer.throwIfAborted();

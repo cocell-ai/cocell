@@ -1,12 +1,13 @@
-import { constants, statfsSync } from 'node:fs';
-import { lstat, open, opendir, readlink, type FileHandle } from 'node:fs/promises';
+import { statfsSync } from 'node:fs';
+import { open, opendir, stat, type FileHandle } from 'node:fs/promises';
 import type { IncomingHttpHeaders } from 'node:http';
+import { resolve } from 'node:path';
 import { addAbortSignal, Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import send from '@fastify/send';
 import type { Driver } from './drivers/driver.ts';
 import { Problem } from './management.ts';
-import { fileDownloadHeaders, relativeProjectFilePath, type ProjectFileOutput } from './project-files.ts';
+import { fileDownloadHeaders, type ProjectFileOutput } from './project-files.ts';
 
 const descriptors = '/proc/self/fd';
 // Linux O_PATH pins the inode without opening pipes or devices for I/O.
@@ -25,21 +26,7 @@ export function supportsHostFileReading() {
   }
 }
 
-async function openWithinProject(candidate: string, root: string) {
-  const handle = await open(candidate, openPath);
-  try {
-    // Check the file actually opened by the kernel, then use this descriptor for all I/O.
-    const openedPath = await readlink(descriptorPath(handle));
-    if (!openedPath.startsWith('/') || relativeProjectFilePath(openedPath, root) === undefined)
-      throw unavailable();
-    return handle;
-  } catch (error) {
-    await handle.close();
-    throw error;
-  }
-}
-
-async function listDirectory(handle: FileHandle, root: string, out: ProjectFileOutput, signal: AbortSignal) {
+async function listDirectory(handle: FileHandle, out: ProjectFileOutput, signal: AbortSignal) {
   const path = descriptorPath(handle);
   const directory = await opendir(path);
   try {
@@ -51,24 +38,16 @@ async function listDirectory(handle: FileHandle, root: string, out: ProjectFileO
       signal.throwIfAborted();
       const candidate = path + '/' + entry.name;
       try {
-        let stat = await lstat(candidate);
-        if (stat.isSymbolicLink()) {
-          const linked = await openWithinProject(candidate, root);
-          try {
-            stat = await linked.stat();
-          } finally {
-            await linked.close();
-          }
-        }
-        if (!stat.isDirectory() && !stat.isFile()) continue;
-        batch += separator + JSON.stringify({ name: entry.name, directory: stat.isDirectory(), size: stat.size });
+        const entryStat = await stat(candidate);
+        if (!entryStat.isDirectory() && !entryStat.isFile()) continue;
+        batch += separator + JSON.stringify({ name: entry.name, directory: entryStat.isDirectory(), size: entryStat.size });
         separator = ',';
         if (batch.length >= 64 << 10) {
           await out.write(Buffer.from(batch), signal);
           batch = '';
         }
       } catch (error) {
-        if (!missing(error) && !(error instanceof Problem && error.status === 404)) throw error;
+        if (!missing(error)) throw error;
       }
     }
     signal.throwIfAborted();
@@ -85,7 +64,7 @@ async function downloadFile(handle: FileHandle, path: string, request: IncomingH
   const range = request['if-range'] === undefined && /^bytes=(\d*)-(\d*)$/i.exec(request.range?.trim() ?? '');
   const headers = range && (range[1] || range[2]) ? { range: `bytes=${range[1]}-${range[2]}` } : {};
   const input = Object.assign(Readable.from([]), { method: 'GET', headers });
-  // Send opens the descriptor path of the file already resolved within the project.
+  // Send opens the pinned descriptor so it reads the same inode if the path changes.
   const { statusCode, headers: responseHeaders, stream, type } = await send(input, String(handle.fd), {
     root: descriptors,
     index: false,
@@ -121,19 +100,13 @@ async function downloadFile(handle: FileHandle, path: string, request: IncomingH
 export const readHostFile: NonNullable<Driver['readFile']> = async (project, path, download, headers, out, signal) => {
   signal.throwIfAborted();
   try {
-    const root = await open(project.cwd, openPath | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    const handle = await open(resolve(project.cwd, path), openPath);
     try {
-      if (await readlink(descriptorPath(root)) !== project.cwd) throw unavailable();
-      const handle = path ? await openWithinProject(descriptorPath(root) + '/' + path, project.cwd) : root;
-      try {
-        signal.throwIfAborted();
-        if (download) await downloadFile(handle, path, headers, out, signal);
-        else await listDirectory(handle, project.cwd, out, signal);
-      } finally {
-        if (handle !== root) await handle.close();
-      }
+      signal.throwIfAborted();
+      if (download) await downloadFile(handle, path, headers, out, signal);
+      else await listDirectory(handle, out, signal);
     } finally {
-      await root.close();
+      await handle.close();
     }
   } catch (error) {
     if (missing(error)) throw unavailable();
