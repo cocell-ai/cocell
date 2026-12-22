@@ -46,7 +46,7 @@ function requestApi(
     }
     let req;
     if (socketPath !== undefined) {
-      if (!socketPath) throw Error('Expected a daemon socket path');
+      if (!socketPath) throw Error('Expected a Connector socket path');
       req = http({ ...options, socketPath, path: endpoint, headers }, response);
     } else {
       if (!connection) loadClientConfig();
@@ -64,7 +64,7 @@ function requestApi(
     }
     req.on('error', (error: NodeJS.ErrnoException) => {
       if (socketPath && (error.code === 'ECONNREFUSED' || error.code === 'ENOENT'))
-        reject(Error('Local daemon is offline. Check ' + socketPath + ' and start cocelld.'));
+        reject(Error('Local Connector is offline. Check ' + socketPath + ' and start cocell connector.'));
       else reject(deadline.signal.aborted && streamResponse ? new ApiError(504, 'CoCell response timed out') : error);
     });
     req.once('close', () => clearTimeout(timer));
@@ -245,7 +245,7 @@ export async function proxyProjectService(target: string, port: number, req: Inc
   const exchange = { req, out, head, signal, responseHeaders };
   try {
     if (socketPath !== undefined) {
-      if (!socketPath) throw Error('Expected a daemon socket path');
+      if (!socketPath) throw Error('Expected a Connector socket path');
       return await proxyDaemonService(exchange, { socketPath, path: endpoint });
     }
     loadClientConfig();

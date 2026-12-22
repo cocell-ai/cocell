@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "files": [
     "dist/*.js",
+    "!dist/cocelld.js",
     "dist/api.d.ts",
     "dist/client.d.ts",
     "dist/transport.d.ts",
@@ -20,11 +21,10 @@
     "./api": "./dist/api.js"
   },
   "bin": {
-    "cocell": "dist/cli.js",
-    "cocelld": "dist/cocelld.js"
+    "cocell": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js dist/cocelld.js",
+    "build": "tsc && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "cocell": "node src/cli.ts",
     "install:cli": "pnpm build && node scripts/install-cli.mjs",

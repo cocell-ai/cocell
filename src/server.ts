@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import type { ProjectLifecycle } from './api.ts';
 import type { PreviewOpen } from './connector-request.ts';
 import { connectorStreams } from './connector-streams.ts';
@@ -11,11 +12,13 @@ import { forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 import { readProjectResult, type ProjectOperation } from './project-operation.ts';
 import { fileRequestHeaders } from './project-files.ts';
+import { acpUpstreams, connectAcp, relayAcp } from './acp-network.ts';
 import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 
 interface Project {
   cwd: string;
   commands: string[];
+  acpAgents?: string[];
   lifecycle?: ProjectLifecycle;
   capabilities?: { files?: true; ports?: true };
   fileTimeout?: number;
@@ -48,7 +51,9 @@ function parseRegistration(raw: string) {
       !item.cwd ||
       !Array.isArray(item.commands) ||
       !item.commands.every(validName) ||
-      new Set(item.commands).size !== item.commands.length
+      new Set(item.commands).size !== item.commands.length ||
+      (item.acpAgents !== undefined && (!Array.isArray(item.acpAgents) ||
+        !item.acpAgents.every(validName) || new Set(item.acpAgents).size !== item.acpAgents.length))
     )
       return;
     const l = item.lifecycle;
@@ -68,6 +73,7 @@ function parseRegistration(raw: string) {
     projects.set(item.name, {
       cwd: item.cwd,
       commands: item.commands,
+      acpAgents: item.acpAgents,
       fileTimeout,
       ...(files || ports ? { capabilities: { files, ports } } : {}),
       ...(l && {
@@ -90,6 +96,7 @@ type ProjectStream = {
   project: string;
   cwd: string;
   permits?(project: Project): boolean;
+  closeWithDevice?: boolean;
   cancel(error: Problem): void;
 };
 
@@ -105,6 +112,7 @@ export async function serve() {
   if (!url) throw Error('Set COCELL_DATABASE_URL');
   const pairingOrigin = process.env.COCELL_PAIRING_WEB_ORIGIN
     ? pairingWebOrigin(process.env.COCELL_PAIRING_WEB_ORIGIN) : undefined;
+  const upstreams = acpUpstreams(process.env.COCELL_ACP_UPSTREAMS);
   const store = database(url);
   try {
     await store.check();
@@ -113,17 +121,26 @@ export async function serve() {
     await store.close();
     throw Error('PostgreSQL unavailable or missing CoCell schema');
   }
-  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin);
+  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin, upstreams);
 }
 
-export function listen(store: Store, web: string, port: number, pairingOrigin?: string) {
+export function listen(store: Store, web: string, port: number, pairingOrigin?: string, upstreams = acpUpstreams(undefined)) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
+  const gatewayAgents = new Map<string, Set<string>>();
+  for (const key of upstreams.keys()) {
+    const index = key.lastIndexOf('/');
+    const target = key.slice(0, index);
+    const agents = gatewayAgents.get(target) ?? new Set<string>();
+    agents.add(key.slice(index + 1));
+    gatewayAgents.set(target, agents);
+  }
   const streams = connectorStreams();
   const projectStreams = new Set<ProjectStream>();
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
   const identities = new WeakMap<WebSocket, Identity>();
   const connectors = new WeakSet<WebSocket>();
+  const acpHandshakes = new WeakMap<IncomingMessage, string>();
   const alive = new WeakSet<WebSocket>();
   // A role or credential change must also invalidate handshakes already in flight.
   let generation = 0;
@@ -136,7 +153,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     const items = [];
     for (const [device, entry] of devices) {
       if (scopeId && device !== scopeId) continue;
-      for (const [project, { fileTimeout, ...details }] of entry.projects)
+      for (const [project, { fileTimeout, acpAgents, ...details }] of entry.projects)
         items.push({ device, project, ...details });
     }
     return items;
@@ -160,6 +177,21 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       const actor = await authenticate(req, !!route);
       guard(version);
       if (route) return await projectService(route, req, res, actor);
+      if (req.method === 'GET' && req.url === '/v1/acp') {
+        const deviceScope = scope(actor);
+        const routes = [];
+        for (const [device, entry] of devices) {
+          if (deviceScope && deviceScope !== device) continue;
+          for (const [project, current] of entry.projects) {
+            if (!previewAvailable(current)) continue;
+            const agents = new Set(current.acpAgents ?? []);
+            for (const agent of gatewayAgents.get(device + '/' + project) ?? []) agents.add(agent);
+            for (const agent of agents) routes.push({ device, project, agent });
+          }
+        }
+        reply(res, 200, { routes });
+        return;
+      }
       const result = await management(req, res, store, actor, {
         deviceStatus(id) {
           const device = devices.get(id);
@@ -216,6 +248,53 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         clearTimeout(timer);
         return await projectService(service, req, stream, actor, head);
       }
+      if (req.url?.startsWith('/v1/acp/')) {
+        const key = req.url.slice('/v1/acp/'.length);
+        const parts = key.split('/');
+        if (parts.length !== 3 || !parts.every(validName)) throw new Problem(404, 'Unknown ACP route');
+        const [id, name, agent] = parts;
+        const actor = await authenticate(req);
+        guard(version);
+        if (scope(actor) && actor.id !== id) throw new Problem(403, 'Outside device scope');
+        const upstream = upstreams.get(key);
+        const device = devices.get(id);
+        const project = device?.projects.get(name);
+        if (!device || !project || !previewAvailable(project))
+          throw new Problem(409, 'ACP project unavailable');
+        function permits(candidate: Project) {
+          return previewAvailable(candidate) && (!!upstream || candidate.acpAgents?.includes(agent) === true);
+        }
+        if (!permits(project)) throw new Problem(404, 'Unknown ACP route');
+        const destination = upstream ? await connectAcp(upstream, stream)
+          : await connectorAcp(device, name, project.cwd, agent, stream);
+        try {
+          guard(version);
+          const current = device.projects.get(name);
+          if (stream.destroyed || devices.get(id) !== device ||
+              !current || current.cwd !== project.cwd || !permits(current))
+            throw new Problem(409, 'ACP project unavailable');
+          acpHandshakes.set(req, destination.connectionId);
+          const onClose = () => destination.socket.terminate();
+          stream.once('close', onClose);
+          server.handleUpgrade(req, stream, head, (socket) => {
+            stream.off('close', onClose);
+            identities.set(socket, actor);
+            alive.add(socket);
+            socket.on('pong', () => alive.add(socket));
+            const read: ProjectStream = {
+              device, actor: actor.id, project: name, cwd: project.cwd, permits, closeWithDevice: true,
+              cancel: () => socket.terminate(),
+            };
+            projectStreams.add(read);
+            socket.once('close', () => projectStreams.delete(read));
+            relayAcp(socket, destination.socket);
+          });
+          return;
+        } catch (error) {
+          destination.socket.terminate();
+          throw error;
+        }
+      }
       const exec = req.url?.startsWith('/v1/exec/');
       const path = exec ? req.url!.slice('/v1'.length) : req.url;
       const parts = path?.slice(1).split('/') ?? [];
@@ -242,6 +321,31 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       clearTimeout(timer);
     }
   });
+
+  function connectorAcp(device: Device, project: string, cwd: string, agent: string, stream: Duplex) {
+    return new Promise<{ socket: WebSocket; connectionId: string }>((resolve, reject) => {
+      const close = streams.open(device.socket, { kind: 'acp', project, cwd, agent }, {
+        caller: stream,
+        timeout: 7000,
+        attachOnly: true,
+        ended: () => reject(new Problem(502, 'ACP Connector connection unavailable')),
+        attach(channel) {
+          channel.once('message', (data, binary) => {
+            if (binary || data.toString() !== 'ready') {
+              close();
+              reject(new Problem(502, 'Invalid ACP Connector handshake'));
+              return;
+            }
+            channel.pause();
+            resolve({ socket: channel, connectionId: randomUUID() });
+          });
+          channel.send('ready', (error) => {
+            if (error) channel.terminate();
+          });
+        },
+      });
+    });
+  }
 
   function projectService(
     route: NonNullable<ReturnType<typeof serviceRoute>>,
@@ -401,6 +505,8 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
   });
   server.on('headers', (headers, req) => {
     if (req.url?.startsWith('/register/')) headers.push('X-CoCell-Device-Commands: 1');
+    const connectionId = acpHandshakes.get(req);
+    if (connectionId) headers.push('Acp-Connection-Id: ' + connectionId);
   });
   server.on('connection', (socket, req) => {
     socket.on('error', () => socket.terminate());
@@ -414,7 +520,11 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       socket.once('close', () => {
         clearTimeout(timer);
         streams.disconnect(socket);
-        if (active && devices.get(id) === active) devices.delete(id);
+        if (active && devices.get(id) === active) {
+          devices.delete(id);
+          for (const stream of projectStreams)
+            if (stream.closeWithDevice && stream.device === active) stream.cancel(new Problem(409, 'Device offline'));
+        }
       });
       socket.on('message', (raw, binary) => {
         if (socket.readyState !== WebSocket.OPEN) return;

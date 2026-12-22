@@ -28,6 +28,7 @@ type ProjectBackend = {
 
 export async function startDaemon(options: {
   server?: string;
+  previewPorts?: boolean;
   registration?: ReturnType<typeof savedRegistration>;
 }) {
   const { registration } = options;
@@ -36,7 +37,7 @@ export async function startDaemon(options: {
   const occupied = () => Error('Local Connector socket path is occupied: ' + path + '. Stop the active Connector or inspect the stale path.');
   if (statPath(path)) throw occupied();
 
-  const local = await daemonLocal(registration?.previewPorts);
+  const local = await daemonLocal(options.previewPorts ?? registration?.previewPorts);
   const privatePath = join(dirname(path), '.sock-' + randomUUID().slice(-8));
   const services = new AbortController();
   let stopping = false;
@@ -79,7 +80,7 @@ export async function startDaemon(options: {
               (method === 'DELETE' && validName(id) && action === 'token')))
           throw new Problem(404, 'Unknown endpoint');
         const body = method === 'DELETE' ? undefined : await input(req);
-        if (id === 'local' || body?.id === 'local') throw new Problem(400, 'local is the daemon device alias');
+        if (id === 'local' || body?.id === 'local') throw new Problem(400, 'local is the Connector device alias');
         return reply(res, 200, await remote.changeDevice(path.slice(4), method, body, caller.signal));
       }
       const response = await manageProjects(req, res, null, {

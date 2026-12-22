@@ -43,7 +43,8 @@ jobs:
           cd "$(mktemp -d "$RUNNER_TEMP/cocell-install.XXXXXX")"
           npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP/cocell-release/cocell-cli.tgz"
           node_modules/.bin/cocell --version
-          node_modules/.bin/cocelld --help
+          node_modules/.bin/cocell connector --help
+          test ! -e node_modules/.bin/cocelld
           node --input-type=module -e 'await import("@cocell/cli/api")'
           test -s node_modules/@cocell/cli/skills/cocell/SKILL.md
           test -s node_modules/@cocell/cli/sql/schema.sql

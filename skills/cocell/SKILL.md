@@ -6,8 +6,8 @@ disable-model-invocation: true
 
 ## 选择目标
 
-- 先启动本机 `cocelld`。单机模式直接用 `local/PROJECT`，无需连接中心。访问远端设备时，用 `cocell login --server URL` 登录，再使用 `DEVICE/PROJECT`。
-- 首次把本机接入中心时，用 `cocelld --server URL --pair`，打开命令返回的链接并在 Web 确认。中心需启用设备配对。配对用于让本机项目可从中心访问，`cocell login` 用于给本机客户端授权访问远端设备。
+- 先启动本机 `cocell connector`。单机模式直接用 `local/PROJECT`，无需连接中心。访问远端设备时，用 `cocell login --server URL` 登录，再使用 `DEVICE/PROJECT`。
+- 首次把本机接入中心时，用 `cocell connector --server URL --pair`，打开命令返回的链接并在 Web 确认。中心需启用设备配对。配对用于让本机项目可从中心访问，`cocell login` 用于给本机客户端授权访问远端设备。
 - 用 `cocell whoami` 确认当前身份，用 `cocell list` 查在线项目和工作目录，用 `cocell project inspect DEVICE/PROJECT` 查看指定项目的状态。远端项目未列出时，先核对中心、设备在线状态和当前权限。
 
 ## 执行与读取文件

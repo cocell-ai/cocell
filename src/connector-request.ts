@@ -10,6 +10,7 @@ export type PreviewOpen = (ProjectPath & { kind: 'file'; download: boolean }) |
   (ProjectPath & { kind: 'service'; port: number });
 export type ConnectorRequest =
   | { kind: 'exec'; project: string; command: string }
+  | { kind: 'acp'; project: string; cwd: string; agent: string }
   | PreviewOpen
   | ({ kind: 'projectOperation' } & ProjectOperation);
 
@@ -32,6 +33,8 @@ export function readConnectorRequest(text: string): (ConnectorRequest & { ticket
 
   const { cwd, path, download, port } = payload;
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) return;
+  if (kind === 'acp' && fields === 2 && validName(payload.agent))
+    return { kind, ticket, project, cwd, agent: payload.agent };
   if (kind === 'service' && fields === 3 && validPort(port) && typeof path === 'string' && validServicePath(path))
     return { kind, ticket, project, cwd, path, port };
   if (kind === 'file' && fields === 3 && typeof download === 'boolean' && validProjectFilePath(path, download))

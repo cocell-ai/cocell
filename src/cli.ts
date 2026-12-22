@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 
-const clientHelp = `Start cocelld to use the CLI. For remote operations, run cocell login --server URL.
+const clientHelp = `Start cocell connector to use the CLI. For remote operations, run cocell login --server URL.
 Use a device token for its permitted scope or a Web token for global administration.`;
 const help = new Map([
   [
@@ -37,18 +37,17 @@ For browser pairing, apply sql/device-pairings.sql and set COCELL_PAIRING_WEB_OR
 Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   ],
   [
-    'connect',
-    `cocell connect [--server URL] [--token TOKEN|-] [--background] [--preview-ports|--no-preview-ports]
-cocell connect CONFIG.json
+    'connector',
+    `cocell connector [--server URL] [--pair | --token -] [--background] [--preview-ports|--no-preview-ports]
+cocell connector --config CONFIG.json
 
-connect  Supply --server URL to pair a new device in the Web UI, or --token - to read an existing device token.
-The Server resolves the device ID from its token. After device login, connect can reuse that token.
-With no URL override, use the address and TLS paths from client.env when available.
---background saves private device settings and enables the Linux systemd user service.
+Provides network ACP for registered agents and exec for commands.
+Run without arguments to use the local Connector and any saved Server registration.
+Use --server URL --pair to register a device or --server URL --token - to read an existing device token.
+--background enables cocell-connector.service on Linux user systemd.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
 Host port preview connects to this device's 127.0.0.1 and is enabled by default.
-Use --no-preview-ports or top-level previewPorts: false to disable it on the next Connector start.
-Project processes inherit the device token and client TLS paths for same-device list and exec.
+Register Codex, Claude Code or other ACP adapters as acp or *-acp command aliases.
 Host CONFIG.json (default)
 {
   "projects": [
@@ -104,7 +103,7 @@ ${clientHelp}`,
 ]);
 const usage =
   [...help.values()].map((text) => text.split('\n\n')[0]).join('\n') +
-  '\nStart cocelld before running CLI operations.' +
+  '\nStart cocell connector before running local CLI operations.' +
   '\ncocell --version\nRun cocell COMMAND --help for details.';
 
 async function main() {
@@ -128,13 +127,7 @@ async function main() {
   if (command === 'project' && args[0] === 'register') args[0] = 'add';
   if (command === 'project')
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
-  if (
-    command === 'connect' &&
-    (!args.length || args[0].startsWith('-'))
-  )
-    return (await import('./device.ts')).device(args);
-  if (command === 'connect' && args.length === 1)
-    return (await import('./connector.ts')).connect(args[0]);
+  if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
   if (command === 'exec') {
     const tty = args[0] === '-it';
     if (tty) args.shift();
