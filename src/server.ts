@@ -164,6 +164,18 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       const actor = await authenticate(req, !!route);
       guard(version);
       if (route) return await projectService(route, req, res, actor);
+      if (req.method === 'GET' && req.url === '/v1/acp') {
+        const deviceScope = scope(actor);
+        const routes = [];
+        for (const key of upstreams.keys()) {
+          const [device, project, agent] = key.split('/');
+          if (deviceScope && deviceScope !== device) continue;
+          const online = devices.get(device)?.projects.get(project);
+          if (online && previewAvailable(online)) routes.push({ device, project, agent });
+        }
+        reply(res, 200, { routes });
+        return;
+      }
       const result = await management(req, res, store, actor, {
         deviceStatus(id) {
           const device = devices.get(id);
