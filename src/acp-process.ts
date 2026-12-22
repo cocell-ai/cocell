@@ -16,7 +16,7 @@ export function acpCommands(project: Project, device?: ReadonlyMap<string, strin
   ));
 }
 
-export async function launchAcp(socket: WebSocket, driver: Driver, project: Project, path: string) {
+export async function launchAcp(socket: WebSocket, driver: Driver, project: Project, path: string, sendReady = true) {
   const abort = new AbortController();
   const stdin = new PassThrough();
   let pending: Buffer[] = [];
@@ -70,7 +70,7 @@ export async function launchAcp(socket: WebSocket, driver: Driver, project: Proj
       }
     }
   }
-  socket.send('ready', (error) => { if (error) socket.terminate(); });
+  if (sendReady) socket.send('ready', (error) => { if (error) socket.terminate(); });
   let code = 1;
   try { code = await driver.exec(project, path, [], { stdin, output, signal: abort.signal }); }
   catch { stop(); }
