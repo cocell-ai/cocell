@@ -1,3 +1,4 @@
+import { acpCommands, launchAcp } from './acp-process.ts';
 import { lifecycle } from './projects.ts';
 import { readConnectorRequest, readPreviewFrame } from './connector-request.ts';
 import { deviceIdentity, savedRegistration, waitForDeviceIdentity } from './daemon-config.ts';
@@ -176,6 +177,7 @@ export async function runConnector(
     connection.once('upgrade', (response) => {
       advertiseDeviceCommands = response.headers['x-cocell-device-commands'] === '1';
     });
+    const acpSessions = new Map<WebSocket, { project: string; cwd: string; agent: string; path: string }>();
     const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
     let refresh: NodeJS.Timeout;
     let last = '';
@@ -188,6 +190,11 @@ export async function runConnector(
         for (const [socket, { command, path }] of deviceExecs) {
           if (paths.get(command) !== path) socket.close(1008, 'Device command changed');
         }
+        for (const [socket, { project, cwd, agent, path }] of acpSessions) {
+          const current = projects.get(project);
+          if (!current || current.cwd !== cwd || acpCommands(current, driver.deviceCommands).get(agent) !== path)
+            socket.close(1008, 'ACP project or command changed');
+        }
         const snapshot = items.map((item) => {
           const files = deviceFileCapabilities(driver, item);
           const ports = preview?.ports(item);
@@ -195,6 +202,7 @@ export async function runConnector(
             name: item.name,
             cwd: item.cwd,
             commands: [...item.commands.keys()],
+            acpAgents: [...acpCommands(item, driver.deviceCommands).keys()],
             lifecycle: item.lifecycle,
             capabilities: files || ports ? { ...files, ports } : undefined,
           };
@@ -235,6 +243,7 @@ export async function runConnector(
       socket.once('close', () => {
         sessions.delete(socket);
         deviceExecs.delete(socket);
+        acpSessions.delete(socket);
       });
       socket.once('message', async (data, binary) => {
         if (stopping || socket.readyState !== WebSocket.OPEN || connection.readyState !== WebSocket.OPEN) return;
@@ -255,6 +264,14 @@ export async function runConnector(
           if (!project) return socket.close(1008, 'Project unavailable');
           const command = projectCommand(project, request.command, driver.deviceCommands);
           return void launchExec(socket, driver, project, command, text);
+        }
+        if (request.kind === 'acp') {
+          const current = projects.get(request.project);
+          const path = current && acpCommands(current, driver.deviceCommands).get(request.agent);
+          if (text !== 'ready' || !current || current.cwd !== request.cwd || !path)
+            return socket.close(1008, 'ACP project or command unavailable');
+          acpSessions.set(socket, { project: request.project, cwd: current.cwd, agent: request.agent, path });
+          return void launchAcp(socket, driver, current, path);
         }
         const input = readPreviewFrame(text, request);
         if (!input) return socket.close(1008, 'Invalid preview request');

@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import type { ProjectLifecycle } from './api.ts';
 import type { PreviewOpen } from './connector-request.ts';
 import { connectorStreams } from './connector-streams.ts';
@@ -17,6 +18,7 @@ import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 interface Project {
   cwd: string;
   commands: string[];
+  acpAgents?: string[];
   lifecycle?: ProjectLifecycle;
   capabilities?: { files?: true; ports?: true };
   fileTimeout?: number;
@@ -49,7 +51,9 @@ function parseRegistration(raw: string) {
       !item.cwd ||
       !Array.isArray(item.commands) ||
       !item.commands.every(validName) ||
-      new Set(item.commands).size !== item.commands.length
+      new Set(item.commands).size !== item.commands.length ||
+      (item.acpAgents !== undefined && (!Array.isArray(item.acpAgents) ||
+        !item.acpAgents.every(validName) || new Set(item.acpAgents).size !== item.acpAgents.length))
     )
       return;
     const l = item.lifecycle;
@@ -69,6 +73,7 @@ function parseRegistration(raw: string) {
     projects.set(item.name, {
       cwd: item.cwd,
       commands: item.commands,
+      acpAgents: item.acpAgents,
       fileTimeout,
       ...(files || ports ? { capabilities: { files, ports } } : {}),
       ...(l && {
@@ -122,6 +127,14 @@ export async function serve() {
 export function listen(store: Store, web: string, port: number, pairingOrigin?: string, upstreams = acpUpstreams(undefined)) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
+  const gatewayAgents = new Map<string, Set<string>>();
+  for (const key of upstreams.keys()) {
+    const index = key.lastIndexOf('/');
+    const target = key.slice(0, index);
+    const agents = gatewayAgents.get(target) ?? new Set<string>();
+    agents.add(key.slice(index + 1));
+    gatewayAgents.set(target, agents);
+  }
   const streams = connectorStreams();
   const projectStreams = new Set<ProjectStream>();
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
@@ -140,7 +153,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     const items = [];
     for (const [device, entry] of devices) {
       if (scopeId && device !== scopeId) continue;
-      for (const [project, { fileTimeout, ...details }] of entry.projects)
+      for (const [project, { fileTimeout, acpAgents, ...details }] of entry.projects)
         items.push({ device, project, ...details });
     }
     return items;
@@ -167,11 +180,14 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       if (req.method === 'GET' && req.url === '/v1/acp') {
         const deviceScope = scope(actor);
         const routes = [];
-        for (const key of upstreams.keys()) {
-          const [device, project, agent] = key.split('/');
+        for (const [device, entry] of devices) {
           if (deviceScope && deviceScope !== device) continue;
-          const online = devices.get(device)?.projects.get(project);
-          if (online && previewAvailable(online)) routes.push({ device, project, agent });
+          for (const [project, current] of entry.projects) {
+            if (!previewAvailable(current)) continue;
+            const agents = new Set(current.acpAgents ?? []);
+            for (const agent of gatewayAgents.get(device + '/' + project) ?? []) agents.add(agent);
+            for (const agent of agents) routes.push({ device, project, agent });
+          }
         }
         reply(res, 200, { routes });
         return;
@@ -236,22 +252,26 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         const key = req.url.slice('/v1/acp/'.length);
         const parts = key.split('/');
         if (parts.length !== 3 || !parts.every(validName)) throw new Problem(404, 'Unknown ACP route');
-        const [id, name] = parts;
+        const [id, name, agent] = parts;
         const actor = await authenticate(req);
         guard(version);
         if (scope(actor) && actor.id !== id) throw new Problem(403, 'Outside device scope');
         const upstream = upstreams.get(key);
-        if (!upstream) throw new Problem(404, 'Unknown ACP route');
         const device = devices.get(id);
         const project = device?.projects.get(name);
         if (!device || !project || !previewAvailable(project))
           throw new Problem(409, 'ACP project unavailable');
-        const destination = await connectAcp(upstream, stream);
+        function permits(candidate: Project) {
+          return previewAvailable(candidate) && (!!upstream || candidate.acpAgents?.includes(agent) === true);
+        }
+        if (!permits(project)) throw new Problem(404, 'Unknown ACP route');
+        const destination = upstream ? await connectAcp(upstream, stream)
+          : await connectorAcp(device, name, project.cwd, agent, stream);
         try {
           guard(version);
           const current = device.projects.get(name);
           if (stream.destroyed || devices.get(id) !== device ||
-              !current || current.cwd !== project.cwd || !previewAvailable(current))
+              !current || current.cwd !== project.cwd || !permits(current))
             throw new Problem(409, 'ACP project unavailable');
           acpHandshakes.set(req, destination.connectionId);
           const onClose = () => destination.socket.terminate();
@@ -262,7 +282,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
             alive.add(socket);
             socket.on('pong', () => alive.add(socket));
             const read: ProjectStream = {
-              device, actor: actor.id, project: name, cwd: project.cwd, permits: previewAvailable, closeWithDevice: true,
+              device, actor: actor.id, project: name, cwd: project.cwd, permits, closeWithDevice: true,
               cancel: () => socket.terminate(),
             };
             projectStreams.add(read);
@@ -301,6 +321,31 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       clearTimeout(timer);
     }
   });
+
+  function connectorAcp(device: Device, project: string, cwd: string, agent: string, stream: Duplex) {
+    return new Promise<{ socket: WebSocket; connectionId: string }>((resolve, reject) => {
+      const close = streams.open(device.socket, { kind: 'acp', project, cwd, agent }, {
+        caller: stream,
+        timeout: 7000,
+        attachOnly: true,
+        ended: () => reject(new Problem(502, 'ACP Connector connection unavailable')),
+        attach(channel) {
+          channel.once('message', (data, binary) => {
+            if (binary || data.toString() !== 'ready') {
+              close();
+              reject(new Problem(502, 'Invalid ACP Connector handshake'));
+              return;
+            }
+            channel.pause();
+            resolve({ socket: channel, connectionId: randomUUID() });
+          });
+          channel.send('ready', (error) => {
+            if (error) channel.terminate();
+          });
+        },
+      });
+    });
+  }
 
   function projectService(
     route: NonNullable<ReturnType<typeof serviceRoute>>,
