@@ -13,13 +13,10 @@ import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { daemonApi } from './api.ts';
-import { configDir, createPrivate, deviceFile, clientSettings, readPrivate, systemConfigDir, writePrivate } from './config.ts';
-import { deviceIdentity, serverOrigin, waitForDeviceIdentity } from './daemon-config.ts';
-import { pairConnector } from './pair-connector.ts';
-import { runConnector } from './connector.ts';
-import { host, hostProjects } from './drivers/host.ts';
+import { configDir, createPrivate, readPrivate, systemConfigDir } from './config.ts';
+import { hostProjects } from './drivers/host.ts';
 import { commands } from './drivers/driver.ts';
-import { validName, validToken } from './transport.ts';
+import { validName } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
 
@@ -118,13 +115,12 @@ export function registerProject(data: Record<string, unknown>) {
   return { name, commands: commands.map((c) => c.name) };
 }
 
-const service = 'cocell-device.service';
-function serviceCommand(program = 'cocell', args = ['connect']) {
+const service = 'cocell-connector.service';
+function serviceCommand(args: string[]) {
   if (args.some((arg) => /[\x00-\x20\x7f"\\$%;]/.test(arg))) throw Error('Unsupported systemd arguments');
   const entry = realpathSync(process.argv[1]);
-  const script = program === 'cocell' ? 'cli.js' : 'cocelld.js';
-  const suffix = args.length ? ' ' + args.join(' ') : '';
-  if (entry.endsWith('/node_modules/@cocell/cli/dist/' + script)) {
+  const suffix = ' connector' + (args.length ? ' ' + args.join(' ') : '');
+  if (entry.endsWith('/node_modules/@cocell/cli/dist/cli.js')) {
     // User systemd may not have npm or the active Node version on PATH.
     const paths = [process.execPath, entry].map((path) => {
       if (/[\x00-\x1f"\\$]/.test(path)) throw new Error('Unsupported systemd install path');
@@ -132,19 +128,19 @@ function serviceCommand(program = 'cocell', args = ['connect']) {
     });
     return paths.join(' ') + suffix;
   }
-  const bin = join(homedir(), '.local/bin', program);
-  if (existsSync(bin) && realpathSync(bin) === entry) return '%h/.local/bin/' + program + suffix;
-  throw new Error('Run installed ' + program + ' for background mode');
+  const bin = join(homedir(), '.local/bin/cocell');
+  if (existsSync(bin) && realpathSync(bin) === entry) return '%h/.local/bin/cocell' + suffix;
+  throw new Error('Run installed cocell connector for background mode');
 }
 
-function userService(service: string, description: string, command: string, prepare: () => boolean) {
+function userService(command: string, prepare: () => boolean) {
   if (process.platform !== 'linux')
     throw new Error(
-      'Background mode requires Linux user systemd. Use foreground connect on other systems.',
+      'Background mode requires Linux user systemd. Run cocell connector in the foreground on other systems.',
     );
   const unit = join(systemConfigDir, 'systemd/user', service);
   const contents = `[Unit]
-Description=${description}
+Description=CoCell Connector
 
 [Service]
 ExecStart=${command}
@@ -174,87 +170,15 @@ WantedBy=default.target
   console.log('Manage with systemctl --user status|stop|restart', service);
 }
 
-export function backgroundDaemon(args: string[], prepare: () => boolean) {
-  let legacyActive = false;
-  try {
-    execFileSync('systemctl', ['--user', 'is-active', '--quiet', service], { stdio: 'ignore' });
-    legacyActive = true;
-  } catch (error) {
-    if (![3, 4].includes((error as { status?: number }).status ?? 0)) throw error;
-  }
-  if (legacyActive) throw Error('Stop the active ' + service + ' before enabling cocelld.service');
-  return userService('cocelld.service', 'CoCell daemon', serviceCommand('cocelld', args), prepare);
-}
-
-function background(settings: { token: string; url: string; cert?: string; key?: string }, previewPorts: boolean | undefined) {
-  return userService(service, 'CoCell Host Connector', serviceCommand(), () => {
-    const saved = readJSON(deviceFile);
-    if (saved === undefined) {
-      createPrivate(deviceFile, JSON.stringify({ ...settings, previewPorts }, null, 2) + '\n');
-    } else {
-      const { previewPorts: previousPreview, token, url, cert, key } = saved;
-      const connection = { token, url, cert, key };
-      if (JSON.stringify(connection) !== JSON.stringify(settings))
-        throw new Error(
-          'Device settings already exist. Update ' + deviceFile + ' and restart the service.',
-        );
-      if (previewPorts !== undefined && previewPorts !== (previousPreview !== false)) {
-        writePrivate(deviceFile, JSON.stringify({ ...connection, previewPorts }, null, 2) + '\n');
-        return true;
-      }
+export function backgroundConnector(args: string[], prepare: () => boolean) {
+  for (const oldUnit of ['cocelld.service', 'cocell-device.service']) {
+    try {
+      execFileSync('systemctl', ['--user', 'is-active', '--quiet', oldUnit], { stdio: 'ignore' });
+    } catch (error) {
+      if ([3, 4].includes((error as { status?: number }).status ?? 0)) continue;
+      throw error;
     }
-    return false;
-  });
-}
-
-export async function device(args: string[]) {
-  const { values } = parseArgs({
-    args,
-    allowNegative: true,
-    options: {
-      token: { type: 'string' },
-      server: { type: 'string' },
-      background: { type: 'boolean' },
-      'preview-ports': { type: 'boolean' },
-    },
-  });
-  const env = process.env;
-  const configuredServer = values.server ?? env.COCELL_URL;
-  const supplied =
-    values.token === '-'
-      ? readFileSync(0, 'utf8').trim()
-      : (values.token ?? env.COCELL_DEVICE_TOKEN);
-  const saved = supplied === undefined ? readJSON(deviceFile) : undefined;
-  if (
-    saved &&
-    ((configuredServer && serverOrigin(configuredServer) !== serverOrigin(saved.url)) ||
-      env.COCELL_CLIENT_CERT ||
-      env.COCELL_CLIENT_KEY)
-  )
-    throw new Error('Supply a device token when overriding saved connection settings');
-  const client = !saved && !values.server && !env.COCELL_URL ? clientSettings() : undefined;
-  let token = supplied ?? saved?.token ?? client?.COCELL_DEVICE_TOKEN;
-  const url = serverOrigin(values.server ?? env.COCELL_URL ?? saved?.url ?? client?.COCELL_URL ?? 'ws://127.0.0.1:7310');
-  const cert = env.COCELL_CLIENT_CERT ?? saved?.cert ?? client?.COCELL_CLIENT_CERT;
-  const key = env.COCELL_CLIENT_KEY ?? saved?.key ?? client?.COCELL_CLIENT_KEY;
-  env.COCELL_URL = url;
-  if (cert) env.COCELL_CLIENT_CERT = resolve(cert);
-  if (key) env.COCELL_CLIENT_KEY = resolve(key);
-  if (token === undefined && configuredServer)
-    token = (await pairConnector(url, env.COCELL_CLIENT_CERT, env.COCELL_CLIENT_KEY, values['preview-ports'])).credential;
-  if (!validToken(token)) throw new Error('Expected a device token or a Server URL for pairing');
-  const resolveDevice = saved && !values.background ? waitForDeviceIdentity : deviceIdentity;
-  const device = await resolveDevice({
-    url, credential: token, cert: env.COCELL_CLIENT_CERT, key: env.COCELL_CLIENT_KEY,
-  });
-  if (values.background)
-    return background({
-      token,
-      url,
-      cert: env.COCELL_CLIENT_CERT,
-      key: env.COCELL_CLIENT_KEY,
-    }, values['preview-ports']);
-  env.COCELL_DEVICE_TOKEN = token;
-  const previewPorts = values['preview-ports'] ?? (saved?.previewPorts !== false);
-  return runConnector(device, token, host(registeredProjects(), previewPorts, configuredDeviceCommands()));
+    throw Error('Stop ' + oldUnit + ' before enabling ' + service);
+  }
+  return userService(serviceCommand(args), prepare);
 }

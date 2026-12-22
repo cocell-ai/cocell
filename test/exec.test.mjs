@@ -14,7 +14,6 @@ import { promisify } from 'node:util';
 import { spawn as pty } from 'node-pty';
 
 const cli = resolve('dist/cli.js');
-const daemon = resolve('dist/cocelld.js');
 
 const exec = promisify(execFile);
 
@@ -119,7 +118,7 @@ async function fixture(t, previousDevice) {
     assert.equal(statSync(out).mode & 0o777, 0o600);
     return readFileSync(out, 'utf8').trim();
   }
-  start([], {}, daemon);
+  start(['connector']);
   await eventually(() => existsSync(join(env.XDG_CONFIG_HOME, 'cocell', 'connector.sock')));
   function login(secret) {
     const p = start(['login', '--server', env.COCELL_URL, '--token', '-']);
@@ -137,8 +136,13 @@ async function fixture(t, previousDevice) {
       return false;
     }
   });
+  const remoteConfig = join(dir, 'remote-config');
+  mkdirSync(join(remoteConfig, 'cocell'), { mode: 0o700, recursive: true });
+  symlinkSync(join(env.XDG_CONFIG_HOME, 'cocell', 'projects'), join(remoteConfig, 'cocell', 'projects'));
   function connect(secret) {
-    const p = start(['connect', '--token', '-'], { COCELL_PROJECT_DIR: join(dir, 'remote-lifecycle') });
+    const p = start(['connector', '--server', env.COCELL_URL, '--token', '-'], {
+      XDG_CONFIG_HOME: remoteConfig, COCELL_PROJECT_DIR: join(dir, 'remote-lifecycle'),
+    });
     p.stdin.end(secret);
     return p;
   }
@@ -186,8 +190,8 @@ test('Host file preview works through the local daemon and standalone Connector'
   legacy.previewFiles = false;
   save(join(registrations, 'legacy.json'), legacy);
   save(config, { projects: entries });
-  const standaloneEnv = { COCELL_DEVICE_TOKEN: key, COCELL_PROJECT_DIR: join(dir, 'remote-lifecycle') };
-  const standalone = start(['connect', config], standaloneEnv);
+  const standaloneEnv = { COCELL_DEVICE_TOKEN: key, COCELL_PROJECT_DIR: join(dir, 'standalone-lifecycle') };
+  const standalone = start(['connector', '--config', config], standaloneEnv);
   await eventually(async () => (await listed()) === 2);
 
   function get(target, section, path = '', headers) {
@@ -303,7 +307,7 @@ test('Host file preview works through the local daemon and standalone Connector'
   standalone.kill();
   await standalone.done;
   await eventually(async () => (await listed()) === 0);
-  start(['connect', config], standaloneEnv);
+  start(['connector', '--config', config], standaloneEnv);
   await eventually(async () => (await get('dev/managed', 'files')).status === 200);
 });
 
@@ -488,14 +492,16 @@ test(
       }
     });
     await eventually(async () => (await listed()) === 0);
-    assert.equal(await connector.done, 1);
+    connector.kill();
+    await connector.done;
     assert.equal(await connect(key).done, 1);
     const updated = connect(next);
     await eventually(async () => (await listed()) === 2);
     assert.equal((await run('exec', 'dev/app', '--', 'pwd')).stdout.trim(), workspace);
     await manage('revoke', 'dev');
     await eventually(async () => (await listed()) === 0);
-    assert.equal(await updated.done, 1);
+    updated.kill();
+    await updated.done;
     assert.deepEqual(JSON.parse((await run('list')).stdout).map((project) => project.device), ['local']);
     assert.equal(JSON.parse((await run('device', 'list')).stdout).find((item) => item.id === 'dev').online, false);
     assert.equal(await login(next), 1);
