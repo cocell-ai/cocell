@@ -82,7 +82,8 @@ export function database(url: string) {
       return row;
     },
     async devices(scope: string | null) {
-      return sql`select ${fields} from devices where (${scope}::text is null or id=${scope}) order by id`;
+      return sql`select ${fields} from devices
+        where revoked_at is null and (${scope}::text is null or id=${scope}) order by id`;
     },
     async change(id: string, change: Change) {
       if (change.action === 'create') {
