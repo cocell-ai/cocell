@@ -9,8 +9,9 @@ import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
 import { deviceFileCapabilities, hostFileReader, streamHostProjectFile } from './device-files.ts';
+import { execRecents, recentsCommand } from './device-recents.ts';
 import { host, hostProjects } from './drivers/host.ts';
-import { commands, deviceCommands, projectCommand, DriverError, type Driver, type Project, type TerminalSize } from './drivers/driver.ts';
+import { commands, deviceCommands, projectCommand, DriverError, type Driver, type IO, type Project, type TerminalSize } from './drivers/driver.ts';
 import { proxyPreview } from './preview-stream.ts';
 import { performProjectOperation } from './project-operation.ts';
 
@@ -21,13 +22,17 @@ function terminalSize(value: unknown): TerminalSize {
   return { cols, rows };
 }
 
-export async function launchExec(
-  socket: WebSocket,
-  driver: Driver,
-  project: Project | undefined,
-  path: string,
-  raw: string,
-) {
+export function launchExec(socket: WebSocket, driver: Driver, project: Project | undefined, path: string, raw: string) {
+  return runExec(socket, raw, (args, io) => driver.exec(project, path, args, io), driver.supportsPty);
+}
+
+export function launchRecents(socket: WebSocket, device: string,
+  projects: () => Iterable<Project> | Promise<Iterable<Project>>, raw: string) {
+  return runExec(socket, raw, (args, io) => execRecents(device, projects, args, io));
+}
+
+async function runExec(socket: WebSocket, raw: string, execute: (args: string[], io: IO) => Promise<number>,
+  supportsPty?: boolean) {
   let args;
   let size: TerminalSize | undefined;
   let resize: ((size: TerminalSize) => void) | undefined;
@@ -45,7 +50,7 @@ export async function launchExec(
     return socket.close(1008, 'Invalid command arguments');
   }
 
-  if (size && !driver.supportsPty) {
+  if (size && !supportsPty) {
     socket.send(Buffer.from('\x02PTY unavailable on this device. Use exec without -it.\n'));
     socket.send('125');
     return;
@@ -83,7 +88,7 @@ export async function launchExec(
   }
   let code;
   try {
-    code = await driver.exec(project, path, args, {
+    code = await execute(args, {
       stdin,
       output,
       signal: controller.signal,
@@ -208,7 +213,7 @@ export async function runConnector(
           };
         });
         const registration = JSON.stringify(advertiseDeviceCommands
-          ? { projects: snapshot, commands: [...paths.keys()] } : snapshot);
+          ? { projects: snapshot, commands: [...new Set([...paths.keys(), recentsCommand])] } : snapshot);
         if (last !== registration) connection.send(registration);
         last = registration;
       } catch (error) {
@@ -255,6 +260,8 @@ export async function runConnector(
         }
         if (request.kind === 'exec') {
           if (request.project === deviceExecTarget) {
+            if (request.command === recentsCommand)
+              return void launchRecents(socket, device, () => projects.values(), text);
             const path = paths.get(request.command);
             if (!path) return socket.close(1008, 'Device command unavailable or mapped to different paths');
             deviceExecs.set(socket, { command: request.command, path });

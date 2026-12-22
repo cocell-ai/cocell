@@ -18,7 +18,7 @@ export type ProjectState = {
   snapshot?: unknown;
 };
 
-function privateDatabase(path: string) {
+export function privateDatabase(path: string) {
   try {
     closeSync(openSync(path, 'wx', 0o600));
   } catch (error) {

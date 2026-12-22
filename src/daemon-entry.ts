@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, linkSync, lstatSync, unlinkSync, type Stats } from 'node:fs';
-import { createServer, type IncomingHttpHeaders } from 'node:http';
+import { createServer, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -56,6 +56,8 @@ export async function startDaemon(options: {
       if (route) return await backend(route.device).service(route, { req, out: res, signal: services.signal });
       if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
       const path = req.url!;
+      if (req.method === 'GET' && path === '/v1/acp')
+        return reply(res, 200, { routes: await local.acpRoutes() });
       if (req.method === 'POST' && path === '/v1/local/login')
         return reply(res, 200, await remote.login(await input(req)));
       if (path === '/v1/local/registrations') {
@@ -119,6 +121,11 @@ export async function startDaemon(options: {
     }
   });
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
+  const acpConnectionIds = new WeakMap<IncomingMessage, string>();
+  server.on('headers', (headers, req) => {
+    const id = acpConnectionIds.get(req);
+    if (id) headers.push('Acp-Connection-Id: ' + id);
+  });
   http.on('upgrade', async (req, stream, head) => {
     const caller = new AbortController();
     const handshakeEnded = () => stream.destroy();
@@ -136,15 +143,20 @@ export async function startDaemon(options: {
       if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
       const parts = req.url!.split('/');
       const [, version, action, target, name, command] = parts;
-      if (parts.length !== 6 || parts[0] !== '' || version !== 'v1' || action !== 'exec' ||
-          !validName(target) || !validExecTarget(name) || !validName(command))
-        throw new Problem(404, 'Invalid execution route');
-      const exec = await backend(target).prepareExec(target, name, command, caller.signal);
+      if (parts.length !== 6 || parts[0] !== '' || version !== 'v1' ||
+          !validName(target) || !validName(command)) throw new Problem(404, 'Invalid route');
+      let connect: (socket: WebSocket) => void;
+      if (action === 'acp' && isLocal(target) && validName(name)) {
+        connect = await local.prepareAcp(name, command);
+        acpConnectionIds.set(req, randomUUID());
+      } else if (action === 'exec' && validExecTarget(name)) {
+        connect = await backend(target).prepareExec(target, name, command, caller.signal);
+      } else throw new Problem(404, 'Invalid route');
       if (stream.destroyed || stopping) return stream.destroy();
       server.handleUpgrade(req, stream, head, (socket) => {
         stream.off('end', handshakeEnded);
         socket.on('error', () => socket.terminate());
-        exec(socket);
+        connect(socket);
       });
     } catch (error) {
       if (!stream.destroyed)
