@@ -1,6 +1,6 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import type { WebSocket } from 'ws';
-import { acpCommands, launchAcp } from './acp-process.ts';
+import { acpCommands, deviceAcpWorkspace, launchAcp } from './acp-process.ts';
 import type { ClientIdentity, DeviceInfo, ProjectInfo } from './api.ts';
 import { lifecycleDir, workspacesDir } from './config.ts';
 import { launchExec, launchRecents } from './connector.ts';
@@ -15,11 +15,12 @@ import type { ServiceRoute } from './preview-http.ts';
 import type { ProjectFileOutput } from './project-files.ts';
 import { performProjectOperation, type ProjectOperation } from './project-operation.ts';
 import { lifecycle } from './projects.ts';
-import { deviceExecTarget } from './transport.ts';
+import { deviceAcpTarget, deviceExecTarget } from './transport.ts';
 
 export async function daemonLocal(previewPorts?: boolean) {
   const driver = await lifecycle(undefined, host(registeredProjects(), previewPorts, configuredDeviceCommands()),
     lifecycleDir, workspacesDir);
+  const workspace = () => deviceAcpWorkspace(driver.deviceCommands);
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;
@@ -44,7 +45,7 @@ export async function daemonLocal(previewPorts?: boolean) {
         if (commands.get(command) !== path) socket.close(1008, 'Device command changed');
       }
       for (const [socket, { project, agent, path }] of acpSessions) {
-        const current = items.find((item) => item.name === project.name);
+        const current = project.name === deviceAcpTarget ? workspace() : items.find((item) => item.name === project.name);
         if (!current || current.cwd !== project.cwd || acpCommands(current, driver.deviceCommands).get(agent) !== path)
           socket.close(1008, 'ACP project or command changed');
       }
@@ -129,11 +130,15 @@ export async function daemonLocal(previewPorts?: boolean) {
     file,
     service,
     async acpRoutes() {
-      return (await projects()).flatMap((project) => Array.from(acpCommands(project, driver.deviceCommands).keys(),
+      const routes = (await projects()).flatMap((project) => Array.from(acpCommands(project, driver.deviceCommands).keys(),
         (agent) => ({ device: 'local', project: project.name, agent })));
+      const work = workspace();
+      return work ? [...routes, ...Array.from(work.commands.keys(),
+        (agent) => ({ device: 'local', project: deviceAcpTarget, agent, cwd: work.cwd }))] : routes;
     },
     async prepareAcp(name: string, agent: string) {
-      const project = await find(name);
+      const project = name === deviceAcpTarget ? workspace() : await find(name);
+      if (!project) throw new Problem(404, 'Unknown ACP route');
       const path = acpCommands(project, driver.deviceCommands).get(agent);
       if (!path) throw new Problem(404, 'Unknown ACP route');
       return (socket: WebSocket) => {
@@ -147,7 +152,11 @@ export async function daemonLocal(previewPorts?: boolean) {
         return (socket: WebSocket) => {
           socket.once('message', (data, binary) => {
             if (binary) return socket.close(1008, 'Invalid command arguments');
-            void launchRecents(socket, 'local', projects, data.toString());
+            void launchRecents(socket, 'local', async () => {
+              const items = await projects();
+              const work = workspace();
+              return work ? [...items, work] : items;
+            }, data.toString());
           });
           socket.send('ready');
         };

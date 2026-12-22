@@ -2,12 +2,13 @@ import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { ProjectLifecycle } from './api.ts';
 import type { PreviewOpen } from './connector-request.ts';
 import { connectorStreams } from './connector-streams.ts';
 import { database, type Identity, type Store } from './store.ts';
 import { authorization, management, Problem, projectOperationValue, reply, scope, type ProjectFile } from './management.ts';
-import { deviceExecTarget, relay, token, validExecTarget, validName } from './transport.ts';
+import { deviceAcpTarget, deviceExecTarget, relay, token, validExecTarget, validName } from './transport.ts';
 import { forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 import { readProjectResult, type ProjectOperation } from './project-operation.ts';
@@ -28,6 +29,7 @@ interface Device {
   socket: WebSocket;
   projects: Map<string, Project>;
   commands: string[];
+  acpWorkspace?: Project;
 }
 
 function parseRegistration(raw: string) {
@@ -85,9 +87,21 @@ function parseRegistration(raw: string) {
       }),
     });
   }
-  return { projects, commands: legacy
+  let acpWorkspace: Project | undefined;
+  if (!legacy && data.acpWorkspace !== undefined) {
+    const { cwd, agents } = data.acpWorkspace ?? {};
+    if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0') ||
+        !Array.isArray(agents) || !agents.length || !agents.every(validName) || new Set(agents).size !== agents.length)
+      return;
+    acpWorkspace = { cwd, acpAgents: agents, commands: [] };
+  }
+  return { projects, acpWorkspace, commands: legacy
     ? [...new Set([...projects.values()].filter(previewAvailable).flatMap((project) => project.commands))]
     : commands as string[] };
+}
+
+function acpProject(device: Device, name: string) {
+  return name === deviceAcpTarget ? device.acpWorkspace : device.projects.get(name);
 }
 
 type ProjectStream = {
@@ -182,6 +196,10 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         const routes = [];
         for (const [device, entry] of devices) {
           if (deviceScope && deviceScope !== device) continue;
+          if (entry.acpWorkspace) {
+            const { cwd, acpAgents } = entry.acpWorkspace;
+            for (const agent of acpAgents ?? []) routes.push({ device, project: deviceAcpTarget, agent, cwd });
+          }
           for (const [project, current] of entry.projects) {
             if (!previewAvailable(current)) continue;
             const agents = new Set(current.acpAgents ?? []);
@@ -251,14 +269,15 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       if (req.url?.startsWith('/v1/acp/')) {
         const key = req.url.slice('/v1/acp/'.length);
         const parts = key.split('/');
-        if (parts.length !== 3 || !parts.every(validName)) throw new Problem(404, 'Unknown ACP route');
         const [id, name, agent] = parts;
+        if (parts.length !== 3 || !validName(id) || (name !== deviceAcpTarget && !validName(name)) || !validName(agent))
+          throw new Problem(404, 'Unknown ACP route');
         const actor = await authenticate(req);
         guard(version);
         if (scope(actor) && actor.id !== id) throw new Problem(403, 'Outside device scope');
         const upstream = upstreams.get(key);
         const device = devices.get(id);
-        const project = device?.projects.get(name);
+        const project = device && acpProject(device, name);
         if (!device || !project || !previewAvailable(project))
           throw new Problem(409, 'ACP project unavailable');
         function permits(candidate: Project) {
@@ -269,7 +288,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
           : await connectorAcp(device, name, project.cwd, agent, stream);
         try {
           guard(version);
-          const current = device.projects.get(name);
+          const current = acpProject(device, name);
           if (stream.destroyed || devices.get(id) !== device ||
               !current || current.cwd !== project.cwd || !permits(current))
             throw new Problem(409, 'ACP project unavailable');
@@ -531,18 +550,19 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         const registration = !binary && parseRegistration(raw.toString());
         if (!registration || (!active && devices.has(id)))
           return socket.close(1008, 'Invalid projects or duplicate device');
-        const { projects, commands } = registration;
+        const { projects, commands, acpWorkspace } = registration;
         if (!active) {
-          active = { socket, projects, commands };
+          active = { socket, projects, commands, acpWorkspace };
           devices.set(id, active);
           clearTimeout(timer);
           void store.seen([id]).catch(() => console.error('Device heartbeat persistence failed'));
         }
         active.projects = projects;
         active.commands = commands;
+        active.acpWorkspace = acpWorkspace;
         for (const read of projectStreams) {
           if (read.device !== active || !read.permits) continue;
-          const project = projects.get(read.project);
+          const project = acpProject(active, read.project);
           if (!project || project.cwd !== read.cwd || !read.permits(project))
             read.cancel(new Problem(409, 'Project unavailable'));
         }

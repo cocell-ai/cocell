@@ -1,8 +1,10 @@
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import type { Driver, Project } from './drivers/driver.ts';
-import { validName } from './transport.ts';
+import { workspacesDir } from './config.ts';
+import { deviceAcpTarget, validName } from './transport.ts';
 
 const maxMessageBytes = 16 << 20;
 
@@ -14,6 +16,21 @@ export function acpCommands(project: Project, device?: ReadonlyMap<string, strin
   return new Map([...mappings].filter(([name, path]) =>
     validName(name) && /^(?:acp|[\w.-]+-acp)$/.test(name) && isAbsolute(path) && !path.includes('\0'),
   ));
+}
+
+export function deviceAcpWorkspace(device?: ReadonlyMap<string, string>, create = false): Project | undefined {
+  if (!device?.size || !isAbsolute(workspacesDir)) return;
+  const workspace: Project = { name: deviceAcpTarget, cwd: workspacesDir, commands: new Map() };
+  workspace.commands = acpCommands(workspace, device);
+  if (!workspace.commands.size) return;
+  try {
+    if (create) mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(workspacesDir);
+    if (stat.isDirectory() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) &&
+        realpathSync(workspacesDir) === workspacesDir) return workspace;
+  } catch {
+    // An unavailable default directory does not withdraw registered projects.
+  }
 }
 
 export async function launchAcp(socket: WebSocket, driver: Driver, project: Project, path: string, sendReady = true) {
