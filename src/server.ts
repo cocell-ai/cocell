@@ -11,6 +11,7 @@ import { forwardPreview, serviceRoute } from './preview-http.ts';
 import { previewHeaders, type PreviewRequest } from './preview-stream.ts';
 import { readProjectResult, type ProjectOperation } from './project-operation.ts';
 import { fileRequestHeaders } from './project-files.ts';
+import { acpUpstreams, connectAcp, relayAcp } from './acp-network.ts';
 import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 
 interface Project {
@@ -90,6 +91,7 @@ type ProjectStream = {
   project: string;
   cwd: string;
   permits?(project: Project): boolean;
+  closeWithDevice?: boolean;
   cancel(error: Problem): void;
 };
 
@@ -105,6 +107,7 @@ export async function serve() {
   if (!url) throw Error('Set COCELL_DATABASE_URL');
   const pairingOrigin = process.env.COCELL_PAIRING_WEB_ORIGIN
     ? pairingWebOrigin(process.env.COCELL_PAIRING_WEB_ORIGIN) : undefined;
+  const upstreams = acpUpstreams(process.env.COCELL_ACP_UPSTREAMS);
   const store = database(url);
   try {
     await store.check();
@@ -113,10 +116,10 @@ export async function serve() {
     await store.close();
     throw Error('PostgreSQL unavailable or missing CoCell schema');
   }
-  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin);
+  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin, upstreams);
 }
 
-export function listen(store: Store, web: string, port: number, pairingOrigin?: string) {
+export function listen(store: Store, web: string, port: number, pairingOrigin?: string, upstreams = acpUpstreams(undefined)) {
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
   const streams = connectorStreams();
@@ -124,6 +127,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
   const server = new WebSocketServer({ noServer: true, maxPayload: 16 << 20 });
   const identities = new WeakMap<WebSocket, Identity>();
   const connectors = new WeakSet<WebSocket>();
+  const acpHandshakes = new WeakMap<IncomingMessage, string>();
   const alive = new WeakSet<WebSocket>();
   // A role or credential change must also invalidate handshakes already in flight.
   let generation = 0;
@@ -215,6 +219,49 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
         guard(version);
         clearTimeout(timer);
         return await projectService(service, req, stream, actor, head);
+      }
+      if (req.url?.startsWith('/v1/acp/')) {
+        const key = req.url.slice('/v1/acp/'.length);
+        const parts = key.split('/');
+        if (parts.length !== 3 || !parts.every(validName)) throw new Problem(404, 'Unknown ACP route');
+        const [id, name] = parts;
+        const actor = await authenticate(req);
+        guard(version);
+        if (scope(actor) && actor.id !== id) throw new Problem(403, 'Outside device scope');
+        const upstream = upstreams.get(key);
+        if (!upstream) throw new Problem(404, 'Unknown ACP route');
+        const device = devices.get(id);
+        const project = device?.projects.get(name);
+        if (!device || !project || !previewAvailable(project))
+          throw new Problem(409, 'ACP project unavailable');
+        const destination = await connectAcp(upstream, stream);
+        try {
+          guard(version);
+          const current = device.projects.get(name);
+          if (stream.destroyed || devices.get(id) !== device ||
+              !current || current.cwd !== project.cwd || !previewAvailable(current))
+            throw new Problem(409, 'ACP project unavailable');
+          acpHandshakes.set(req, destination.connectionId);
+          const onClose = () => destination.socket.terminate();
+          stream.once('close', onClose);
+          server.handleUpgrade(req, stream, head, (socket) => {
+            stream.off('close', onClose);
+            identities.set(socket, actor);
+            alive.add(socket);
+            socket.on('pong', () => alive.add(socket));
+            const read: ProjectStream = {
+              device, actor: actor.id, project: name, cwd: project.cwd, permits: previewAvailable, closeWithDevice: true,
+              cancel: () => socket.terminate(),
+            };
+            projectStreams.add(read);
+            socket.once('close', () => projectStreams.delete(read));
+            relayAcp(socket, destination.socket);
+          });
+          return;
+        } catch (error) {
+          destination.socket.terminate();
+          throw error;
+        }
       }
       const exec = req.url?.startsWith('/v1/exec/');
       const path = exec ? req.url!.slice('/v1'.length) : req.url;
@@ -401,6 +448,8 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
   });
   server.on('headers', (headers, req) => {
     if (req.url?.startsWith('/register/')) headers.push('X-CoCell-Device-Commands: 1');
+    const connectionId = acpHandshakes.get(req);
+    if (connectionId) headers.push('Acp-Connection-Id: ' + connectionId);
   });
   server.on('connection', (socket, req) => {
     socket.on('error', () => socket.terminate());
@@ -414,7 +463,11 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       socket.once('close', () => {
         clearTimeout(timer);
         streams.disconnect(socket);
-        if (active && devices.get(id) === active) devices.delete(id);
+        if (active && devices.get(id) === active) {
+          devices.delete(id);
+          for (const stream of projectStreams)
+            if (stream.closeWithDevice && stream.device === active) stream.cancel(new Problem(409, 'Device offline'));
+        }
       });
       socket.on('message', (raw, binary) => {
         if (socket.readyState !== WebSocket.OPEN) return;
