@@ -9,7 +9,7 @@ const maxMessageBytes = 16 << 20;
 export function acpCommands(project: Project, device?: ReadonlyMap<string, string>) {
   const status = project.lifecycle?.status;
   if (status && status !== 'active' && status !== 'completed') return new Map<string, string>();
-  const mappings = new Map(project.lifecycle?.managed ? device : undefined);
+  const mappings = new Map(device);
   for (const [name, path] of project.commands) mappings.set(name, path);
   return new Map([...mappings].filter(([name, path]) =>
     validName(name) && /^(?:acp|[\w.-]+-acp)$/.test(name) && isAbsolute(path) && !path.includes('\0'),
