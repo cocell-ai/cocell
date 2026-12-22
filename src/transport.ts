@@ -4,6 +4,7 @@ import WebSocket, { type RawData } from 'ws';
 export const validName = (value: unknown): value is string =>
   typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) && value !== '.' && value !== '..';
 
+export const deviceAcpTarget = '@device';
 export const deviceExecTarget = '@device';
 export const validExecTarget = (value: unknown): value is string =>
   value === deviceExecTarget || validName(value);

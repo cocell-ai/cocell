@@ -14,7 +14,7 @@ import { input, manageProjects, Problem, reply, type ProjectFile } from './manag
 import { serviceRoute, type ServiceRoute } from './preview-http.ts';
 import type { ProjectFileOutput } from './project-files.ts';
 import type { ProjectOperation } from './project-operation.ts';
-import { validExecTarget, validName } from './transport.ts';
+import { deviceAcpTarget, validExecTarget, validName } from './transport.ts';
 
 type ProjectBackend = {
   listProjects(signal: AbortSignal): Promise<ProjectInfo[]>;
@@ -146,7 +146,7 @@ export async function startDaemon(options: {
       if (parts.length !== 6 || parts[0] !== '' || version !== 'v1' ||
           !validName(target) || !validName(command)) throw new Problem(404, 'Invalid route');
       let connect: (socket: WebSocket) => void;
-      if (action === 'acp' && isLocal(target) && validName(name)) {
+      if (action === 'acp' && isLocal(target) && (name === deviceAcpTarget || validName(name))) {
         connect = await local.prepareAcp(name, command);
         acpConnectionIds.set(req, randomUUID());
       } else if (action === 'exec' && validExecTarget(name)) {

@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { validName } from './transport.ts';
+import { deviceAcpTarget, validName } from './transport.ts';
 import { DriverError, type Driver, type Project } from './drivers/driver.ts';
 import { openProjectState, type ProjectState } from './project-state.ts';
 import type { ProjectLifecycle } from './api.ts';
@@ -189,6 +189,10 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
     async exec(project, path, args, io) {
       if (closing) throw busy();
       if (!project) return base.exec(undefined, path, args, io);
+      if (project.name === deviceAcpTarget) {
+        if (project.cwd !== data) throw busy();
+        return base.exec(project, path, args, io);
+      }
       return occupy(project, () => base.exec(project, path, args, io));
     },
   };

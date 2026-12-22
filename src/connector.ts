@@ -1,4 +1,4 @@
-import { acpCommands, launchAcp } from './acp-process.ts';
+import { acpCommands, deviceAcpWorkspace, launchAcp } from './acp-process.ts';
 import { lifecycle } from './projects.ts';
 import { readConnectorRequest, readPreviewFrame } from './connector-request.ts';
 import { deviceIdentity, savedRegistration, waitForDeviceIdentity } from './daemon-config.ts';
@@ -7,7 +7,7 @@ import { lifecycleDir, workspacesDir } from './config.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
-import { connectionUrl, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
+import { connectionUrl, deviceAcpTarget, deviceExecTarget, dial, token, type RemoteConnection } from './transport.ts';
 import { deviceFileCapabilities, hostFileReader, streamHostProjectFile } from './device-files.ts';
 import { execRecents, recentsCommand } from './device-recents.ts';
 import { host, hostProjects } from './drivers/host.ts';
@@ -169,6 +169,7 @@ export async function runConnector(
   const managed = !remote && (process.env.COCELL_PROJECT_DIR || process.env.COCELL_WORKSPACES_DIR)
     ? await lifecycle(device, driver, lifecycleDir, workspacesDir) : undefined;
   if (managed) driver = managed;
+  deviceAcpWorkspace(driver.deviceCommands, true);
   let stopping = false;
   let control: WebSocket;
   let retry: NodeJS.Timeout;
@@ -186,17 +187,19 @@ export async function runConnector(
     const deviceExecs = new Map<WebSocket, { command: string; path: string }>();
     let refresh: NodeJS.Timeout;
     let last = '';
+    const workspace = () => deviceAcpWorkspace(driver.deviceCommands);
     async function publish() {
       try {
         const items = await driver.list();
         if (connection.readyState !== WebSocket.OPEN) return;
         projects = new Map(items.map((p) => [p.name, p]));
         paths = deviceCommands(items, driver.deviceCommands);
+        const acpWorkspace = workspace();
         for (const [socket, { command, path }] of deviceExecs) {
           if (paths.get(command) !== path) socket.close(1008, 'Device command changed');
         }
         for (const [socket, { project, cwd, agent, path }] of acpSessions) {
-          const current = projects.get(project);
+          const current = project === deviceAcpTarget ? acpWorkspace : projects.get(project);
           if (!current || current.cwd !== cwd || acpCommands(current, driver.deviceCommands).get(agent) !== path)
             socket.close(1008, 'ACP project or command changed');
         }
@@ -213,7 +216,11 @@ export async function runConnector(
           };
         });
         const registration = JSON.stringify(advertiseDeviceCommands
-          ? { projects: snapshot, commands: [...new Set([...paths.keys(), recentsCommand])] } : snapshot);
+          ? {
+            projects: snapshot,
+            commands: [...new Set([...paths.keys(), recentsCommand])],
+            acpWorkspace: acpWorkspace && { cwd: acpWorkspace.cwd, agents: [...acpWorkspace.commands.keys()] },
+          } : snapshot);
         if (last !== registration) connection.send(registration);
         last = registration;
       } catch (error) {
@@ -260,8 +267,11 @@ export async function runConnector(
         }
         if (request.kind === 'exec') {
           if (request.project === deviceExecTarget) {
-            if (request.command === recentsCommand)
-              return void launchRecents(socket, device, () => projects.values(), text);
+            if (request.command === recentsCommand) {
+              const acpWorkspace = workspace();
+              return void launchRecents(socket, device,
+                () => acpWorkspace ? [...projects.values(), acpWorkspace] : projects.values(), text);
+            }
             const path = paths.get(request.command);
             if (!path) return socket.close(1008, 'Device command unavailable or mapped to different paths');
             deviceExecs.set(socket, { command: request.command, path });
@@ -273,7 +283,7 @@ export async function runConnector(
           return void launchExec(socket, driver, project, command, text);
         }
         if (request.kind === 'acp') {
-          const current = projects.get(request.project);
+          const current = request.project === deviceAcpTarget ? workspace() : projects.get(request.project);
           const path = current && acpCommands(current, driver.deviceCommands).get(request.agent);
           if (text !== 'ready' || !current || current.cwd !== request.cwd || !path)
             return socket.close(1008, 'ACP project or command unavailable');
