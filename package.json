@@ -33,6 +33,7 @@
   },
   "dependencies": {
     "@fastify/send": "4.2.1",
+    "cron-parser": "^5.12.1",
     "postgres": "^3.4.11",
     "ws": "^8.23.2"
   },
