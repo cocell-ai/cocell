@@ -30,3 +30,8 @@ disable-model-invocation: true
 - `cocell device list` 查看当前身份可见的设备。普通设备凭证的操作范围是本设备，管理员可跨设备管理。
 - 管理员可用 `cocell device create NAME --role normal --out NEW_FILE` 签发凭证，`cocell device update NAME --role ROLE` 调整角色，`cocell device rotate NAME --out NEW_FILE` 更换凭证，`cocell device revoke NAME` 撤销凭证。轮换会重新启用已撤销的设备。操作前确认设备与连接影响。
 - 登录时通过隐藏提示输入 token，或用 `--token -` 从标准输入读取。用 `--out` 将新凭证写入私有文件，避免在对话、命令参数和日志中暴露 token。
+
+## 本机定时任务与 CLI 维护
+
+- 用 `cocell job create --at TIME DEVICE/PROJECT -- COMMAND [ARG ...]` 在本机定时启动命令。周期任务用 `--cron EXPR --timezone Asia/Shanghai`。使用 `cocell job list`、`get`、`logs` 和 `cancel` 查看或取消任务。
+- `cocell update` 从 CoCell 的 GitHub Release 更新本机托管的 CLI。需要让正在运行的 Linux 用户 Connector 使用新版时，确认可以中断当前连接后再执行 `cocell restart`。
