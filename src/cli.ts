@@ -101,6 +101,12 @@ Configured command aliases take priority over executables on the Connector PATH.
 Example: cocell exec laptop/app -- pwd
 ${clientHelp}`,
   ],
+  ['update', `cocell update
+
+Install the latest official CLI release in the current user's managed CoCell installation.`],
+  ['restart', `cocell restart
+
+Restart the local Connector managed by Linux user systemd.`],
   ['job', jobHelp],
 ]);
 const usage =
@@ -130,6 +136,8 @@ async function main() {
   if (command === 'project')
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
+  if (command === 'update' && !args.length) return (await import('./cli-update.ts')).updateCli();
+  if (command === 'restart' && !args.length) return (await import('./device.ts')).restartConnector();
   if (command === 'job') return (await import('./job-cli.ts')).jobs(args);
   if (command === 'exec') {
     const tty = args[0] === '-it';

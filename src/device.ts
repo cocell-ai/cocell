@@ -9,11 +9,11 @@ import {
   realpathSync,
   unlinkSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { daemonApi } from './api.ts';
-import { configDir, createPrivate, readPrivate, systemConfigDir } from './config.ts';
+import { configDir, createPrivate, readPrivate, systemConfigDir, writePrivate } from './config.ts';
+import { cliLink, managedCliEntry } from './cli-update.ts';
 import { hostProjects } from './drivers/host.ts';
 import { commands } from './drivers/driver.ts';
 import { validName } from './transport.ts';
@@ -116,30 +116,28 @@ export function registerProject(data: Record<string, unknown>) {
 }
 
 const service = 'cocell-connector.service';
+const serviceFile = join(systemConfigDir, 'systemd/user', service);
+
+function systemdPath(path: string) {
+  if (/[\x00-\x1f"\\$]/.test(path)) throw Error('Unsupported systemd install path');
+  return '"' + path.replaceAll('%', '%%') + '"';
+}
+
 function serviceCommand(args: string[]) {
   if (args.some((arg) => /[\x00-\x20\x7f"\\$%;]/.test(arg))) throw Error('Unsupported systemd arguments');
   const entry = realpathSync(process.argv[1]);
   const suffix = ' connector' + (args.length ? ' ' + args.join(' ') : '');
+  const useLink = existsSync(cliLink) && realpathSync(cliLink) === entry;
   if (entry.endsWith('/node_modules/@cocell/cli/dist/cli.js')) {
     // User systemd may not have npm or the active Node version on PATH.
-    const paths = [process.execPath, entry].map((path) => {
-      if (/[\x00-\x1f"\\$]/.test(path)) throw new Error('Unsupported systemd install path');
-      return '"' + path.replaceAll('%', '%%') + '"';
-    });
-    return paths.join(' ') + suffix;
+    return [process.execPath, useLink ? cliLink : entry].map(systemdPath).join(' ') + suffix;
   }
-  const bin = join(homedir(), '.local/bin/cocell');
-  if (existsSync(bin) && realpathSync(bin) === entry) return '%h/.local/bin/cocell' + suffix;
+  if (useLink) return '%h/.local/bin/cocell' + suffix;
   throw new Error('Run installed cocell connector for background mode');
 }
 
-function userService(command: string, prepare: () => boolean) {
-  if (process.platform !== 'linux')
-    throw new Error(
-      'Background mode requires Linux user systemd. Run cocell connector in the foreground on other systems.',
-    );
-  const unit = join(systemConfigDir, 'systemd/user', service);
-  const contents = `[Unit]
+function connectorUnit(command: string) {
+  return `[Unit]
 Description=CoCell Connector
 
 [Service]
@@ -153,21 +151,57 @@ UnsetEnvironment=COCELL_DATABASE_URL COCELL_WEB_TOKEN COCELL_TOKEN COCELL_DEVICE
 [Install]
 WantedBy=default.target
 `;
-  function systemctl(...args: string[]) {
-    execFileSync('systemctl', ['--user', ...args], { stdio: 'inherit' });
-  }
+}
+
+function systemctl(...args: string[]) {
+  execFileSync('systemctl', ['--user', ...args], { stdio: 'inherit', timeout: 90000 });
+}
+
+function userService(command: string, prepare: () => boolean) {
+  if (process.platform !== 'linux')
+    throw new Error(
+      'Background mode requires Linux user systemd. Run cocell connector in the foreground on other systems.',
+    );
+  const contents = connectorUnit(command);
   systemctl('is-active', '--quiet', 'default.target');
-  const previous = readPrivate(unit);
+  const previous = readPrivate(serviceFile);
   if (previous !== undefined && previous !== contents)
     throw new Error('Refusing to overwrite an existing systemd unit');
   const changed = prepare();
-  if (previous === undefined) createPrivate(unit, contents);
+  if (previous === undefined) createPrivate(serviceFile, contents);
   systemctl('daemon-reload');
   if (changed) {
     systemctl('enable', service);
     systemctl('restart', service);
   } else systemctl('enable', '--now', service);
   console.log('Manage with systemctl --user status|stop|restart', service);
+}
+
+export function restartConnector() {
+  if (process.platform !== 'linux') throw Error('cocell restart requires Linux user systemd');
+  const fragment = execFileSync('systemctl', ['--user', 'show', service, '--property=FragmentPath', '--value'], {
+    encoding: 'utf8', timeout: 10000,
+  }).trim();
+  if (!fragment) throw Error('Connector service is not installed. Run cocell connector --background first.');
+  const oldUnit = fragment === serviceFile ? readPrivate(serviceFile) : undefined;
+  const exec = /^ExecStart=("[^"\r\n]+") "([^"\r\n]+)"( connector[^\r\n]*)$/m.exec(oldUnit ?? '');
+  if (!exec || oldUnit !== connectorUnit(exec[0].slice('ExecStart='.length)) ||
+      !managedCliEntry(exec[2].replaceAll('%%', '%'))) {
+    systemctl('restart', service);
+    return;
+  }
+  if (!managedCliEntry(realpathSync(cliLink))) throw Error('Expected a managed CoCell installation');
+  // Older CoCell units pinned a release directory. Preserve their Node path and Connector arguments.
+  writePrivate(serviceFile, connectorUnit(exec[1] + ' ' + systemdPath(cliLink) + exec[3]));
+  try {
+    systemctl('daemon-reload');
+    systemctl('restart', service);
+  } catch (error) {
+    writePrivate(serviceFile, oldUnit);
+    systemctl('daemon-reload');
+    systemctl('restart', service);
+    throw error;
+  }
 }
 
 export function backgroundConnector(args: string[], prepare: () => boolean) {
