@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
+import { jobHelp } from './job-help.ts';
 
 const clientHelp = `Start cocell connector to use the CLI. For remote operations, run cocell login --server URL.
 Use a device token for its permitted scope or a Web token for global administration.`;
@@ -100,6 +101,7 @@ Configured command aliases take priority over executables on the Connector PATH.
 Example: cocell exec laptop/app -- pwd
 ${clientHelp}`,
   ],
+  ['job', jobHelp],
 ]);
 const usage =
   [...help.values()].map((text) => text.split('\n\n')[0]).join('\n') +
@@ -128,6 +130,7 @@ async function main() {
   if (command === 'project')
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
+  if (command === 'job') return (await import('./job-cli.ts')).jobs(args);
   if (command === 'exec') {
     const tty = args[0] === '-it';
     if (tty) args.shift();

@@ -18,7 +18,7 @@ export type ProjectState = {
   snapshot?: unknown;
 };
 
-export function privateDatabase(path: string) {
+export function privateDatabase(path: string, purpose = 'lifecycle') {
   try {
     closeSync(openSync(path, 'wx', 0o600));
   } catch (error) {
@@ -26,7 +26,7 @@ export function privateDatabase(path: string) {
   }
   const stat = lstatSync(path);
   if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
-    throw Error('Use an owner-only lifecycle database (0600)');
+    throw Error(`Use an owner-only ${purpose} database (0600)`);
 }
 
 export async function openProjectState(
