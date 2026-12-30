@@ -18,6 +18,7 @@ import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 
 interface Project {
   cwd: string;
+  aliasFor?: string;
   commands: string[];
   acpAgents?: string[];
   lifecycle?: ProjectLifecycle;
@@ -51,6 +52,7 @@ function parseRegistration(raw: string) {
       projects.has(item.name) ||
       typeof item.cwd !== 'string' ||
       !item.cwd ||
+      (item.aliasFor !== undefined && (!validName(item.aliasFor) || item.aliasFor === item.name)) ||
       !Array.isArray(item.commands) ||
       !item.commands.every(validName) ||
       new Set(item.commands).size !== item.commands.length ||
@@ -74,6 +76,7 @@ function parseRegistration(raw: string) {
     const ports = item.capabilities?.ports === true ? true : undefined;
     projects.set(item.name, {
       cwd: item.cwd,
+      aliasFor: item.aliasFor,
       commands: item.commands,
       acpAgents: item.acpAgents,
       fileTimeout,
@@ -86,6 +89,11 @@ function parseRegistration(raw: string) {
         },
       }),
     });
+  }
+  for (const project of projects.values()) {
+    if (!project.aliasFor) continue;
+    const target = projects.get(project.aliasFor);
+    if (!target || target.aliasFor || target.cwd !== project.cwd) return;
   }
   let acpWorkspace: Project | undefined;
   if (!legacy && data.acpWorkspace !== undefined) {

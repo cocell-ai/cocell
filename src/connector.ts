@@ -209,6 +209,7 @@ export async function runConnector(
           return {
             name: item.name,
             cwd: item.cwd,
+            aliasFor: item.aliasFor,
             commands: [...item.commands.keys()],
             acpAgents: [...acpCommands(item, driver.deviceCommands).keys()],
             lifecycle: item.lifecycle,
@@ -283,11 +284,12 @@ export async function runConnector(
           return void launchExec(socket, driver, project, command, text);
         }
         if (request.kind === 'acp') {
-          const current = request.project === deviceAcpTarget ? workspace() : projects.get(request.project);
+          const requested = request.project === deviceAcpTarget ? workspace() : projects.get(request.project);
+          const current = requested?.aliasFor ? projects.get(requested.aliasFor) : requested;
           const path = current && acpCommands(current, driver.deviceCommands).get(request.agent);
           if (text !== 'ready' || !current || current.cwd !== request.cwd || !path)
             return socket.close(1008, 'ACP project or command unavailable');
-          acpSessions.set(socket, { project: request.project, cwd: current.cwd, agent: request.agent, path });
+          acpSessions.set(socket, { project: current.name, cwd: current.cwd, agent: request.agent, path });
           return void launchAcp(socket, driver, current, path);
         }
         const input = readPreviewFrame(text, request);

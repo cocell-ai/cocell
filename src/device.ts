@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   accessSync,
   constants,
@@ -19,6 +20,14 @@ import { commands } from './drivers/driver.ts';
 import { validName } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
+
+type Registration = {
+  name: string;
+  cwd: string;
+  commands: { name: string; path: string }[];
+  link?: true;
+  bindings?: { name: string; cwd: string }[];
+};
 
 function readJSON(file: string) {
   const contents = readPrivate(file);
@@ -43,16 +52,49 @@ export function registeredProjects() {
     const files = readdirSync(projectsDir)
       .filter((name) => name.endsWith('.json'))
       .sort();
+    const links: { file: string; entry: Registration }[] = [];
     const projects = files.flatMap((file) => {
       try {
-        const item = readJSON(join(projectsDir, file));
-        if (item?.name + '.json' === file) return hostProjects([item]);
+        const path = join(projectsDir, file);
+        const item = readJSON(path) as Registration | undefined;
+        if (!item || item.name + '.json' !== file) return [];
+        if (item.link !== true) return hostProjects([item]);
+        links.push({ file: path, entry: item });
       } catch {
         // Withdraw this project until its registration and directory are valid again.
       }
       return [];
     });
-    const count = files.length - projects.length;
+    const unavailable = files.length - projects.length - links.length;
+    let count = unavailable;
+    const registered = [...projects];
+    for (const { file, entry } of links) {
+      const bindings = Array.isArray(entry.bindings) ? entry.bindings : [];
+      const availableBindings = [];
+      for (const binding of bindings) {
+        try {
+          const [project] = hostProjects([{ ...binding, commands: entry.commands }]);
+          if (project.cwd === binding.cwd && !projects.some(({ name }) => name === project.name)) {
+            projects.push(project);
+            availableBindings.push(project);
+          }
+        } catch { /* A binding is available again when its original directory returns. */ }
+      }
+      try {
+        const [alias] = hostProjects([entry]);
+        let target = [...availableBindings, ...registered].find((project) => project.cwd === alias.cwd &&
+          project.commands.size === alias.commands.size &&
+          [...alias.commands].every(([name, path]) => project.commands.get(name) === path));
+        if (!target) {
+          target = { ...alias, name: 'workspace-' + randomUUID() };
+          writePrivate(file, JSON.stringify({ ...entry, bindings: [...bindings, { name: target.name, cwd: target.cwd }] }) + '\n');
+          projects.push(target);
+        }
+        projects.push({ ...alias, aliasFor: target.name });
+      } catch {
+        count++;
+      }
+    }
     if (count !== skipped) console.error('Unavailable project registrations:', count);
     skipped = count;
     return projects;
@@ -95,20 +137,23 @@ export function registerProject(data: Record<string, unknown>) {
       (data.name !== undefined && !validName(data.name)) ||
       (data.commands !== undefined && (!Array.isArray(data.commands) || !data.commands.every((item) => typeof item === 'string'))))
     throw Error('Expected a local project directory and command definitions');
-  const cwd = realpathSync(data.cwd);
-  const name = (data.name as string | undefined) ?? basename(cwd);
+  const requested = resolve(data.cwd);
+  const cwd = realpathSync(requested);
+  const link = cwd !== requested;
+  const name = (data.name as string | undefined) ?? basename(link ? requested : cwd);
   const commands = ((data.commands as string[] | undefined) ?? ['pwd=/bin/pwd']).map((spec) => {
     const i = spec.indexOf('=');
     if (i <= 0) throw new Error('Expected --command NAME=/absolute/path');
     return { name: spec.slice(0, i), path: spec.slice(i + 1) };
   });
-  const entry = { name, cwd, commands };
+  const entry: Registration = { name, cwd: requested, commands, ...(link && { link: true }) };
   hostProjects([entry]);
   for (const command of commands) accessSync(command.path, constants.X_OK);
   const file = join(projectsDir, name + '.json');
   const existing = readJSON(file);
   if (existing === undefined) createPrivate(file, JSON.stringify(entry, null, 2) + '\n');
-  else if (existing?.name !== name || existing.cwd !== cwd || JSON.stringify(existing.commands) !== JSON.stringify(commands))
+  else if (existing?.name !== name || existing.cwd !== entry.cwd || existing.link !== entry.link ||
+      JSON.stringify(existing.commands) !== JSON.stringify(commands))
     throw new Error(
       'Project name already registered. Use another --name or remove the old registration.',
     );
