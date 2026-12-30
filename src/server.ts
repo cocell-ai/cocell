@@ -217,6 +217,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
             const agents = new Set(current.acpAgents ?? []);
             for (const agent of gatewayAgents.get(device + '/' + project) ?? []) agents.add(agent);
             for (const agent of agents) routes.push({ device, project, agent,
+              ...(current.aliasFor && { workspaceProject: current.aliasFor }),
               ...(current.internal && { cwd: current.cwd, capabilities: current.capabilities }),
             });
           }

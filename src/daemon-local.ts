@@ -141,6 +141,7 @@ export async function daemonLocal(previewPorts?: boolean) {
     async acpRoutes() {
       const routes = (await projects()).flatMap((project) => Array.from(acpCommands(project, driver.deviceCommands).keys(),
         (agent) => ({ device: 'local', project: project.name, agent,
+          ...(project.aliasFor && { workspaceProject: project.aliasFor }),
           ...(project.internal && { cwd: project.cwd, capabilities: describe(project).capabilities }),
         })));
       const work = workspace();
