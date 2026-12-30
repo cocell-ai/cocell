@@ -175,7 +175,7 @@ export async function lifecycle(device: string | undefined, base: Driver, dir: s
       const items = registered.map((p) => {
         const record = records.get(p.name);
         if (record && record.cwd === p.cwd) return { ...p, lifecycle: projectLifecycle(record) };
-        return { ...p, lifecycle: { status: 'active' as const, managed: false, completedAt: null } };
+        return { ...p, lifecycle: p.lifecycle ?? { status: 'active' as const, managed: false, completedAt: null } };
       });
       for (const p of records.values()) {
         if (p.managed) {

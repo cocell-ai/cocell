@@ -11,6 +11,7 @@ export interface Project {
   name: string;
   cwd: string;
   aliasFor?: string;
+  internal?: true;
   commands: Map<string, string>;
   lifecycle?: ProjectLifecycle;
 }

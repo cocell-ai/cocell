@@ -210,6 +210,7 @@ export async function runConnector(
             name: item.name,
             cwd: item.cwd,
             aliasFor: item.aliasFor,
+            internal: item.internal,
             commands: [...item.commands.keys()],
             acpAgents: [...acpCommands(item, driver.deviceCommands).keys()],
             lifecycle: item.lifecycle,

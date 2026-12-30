@@ -19,6 +19,7 @@ import { devicePairing, pairingWebOrigin } from './device-pairing.ts';
 interface Project {
   cwd: string;
   aliasFor?: string;
+  internal?: true;
   commands: string[];
   acpAgents?: string[];
   lifecycle?: ProjectLifecycle;
@@ -77,6 +78,7 @@ function parseRegistration(raw: string) {
     projects.set(item.name, {
       cwd: item.cwd,
       aliasFor: item.aliasFor,
+      internal: item.internal === true ? true : undefined,
       commands: item.commands,
       acpAgents: item.acpAgents,
       fileTimeout,
@@ -171,12 +173,14 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     if (version !== generation || writing)
       throw new Problem(409, 'Device credentials changing, retry');
   }
-  function onlineProjects(scopeId: string | null) {
+  function onlineProjects(scopeId: string | null, name?: string) {
     const items = [];
     for (const [device, entry] of devices) {
       if (scopeId && device !== scopeId) continue;
-      for (const [project, { fileTimeout, acpAgents, ...details }] of entry.projects)
+      for (const [project, { fileTimeout, acpAgents, internal, ...details }] of entry.projects) {
+        if (name ? name !== project : internal) continue;
         items.push({ device, project, ...details });
+      }
     }
     return items;
   }
@@ -212,7 +216,9 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
             if (!previewAvailable(current)) continue;
             const agents = new Set(current.acpAgents ?? []);
             for (const agent of gatewayAgents.get(device + '/' + project) ?? []) agents.add(agent);
-            for (const agent of agents) routes.push({ device, project, agent });
+            for (const agent of agents) routes.push({ device, project, agent,
+              ...(current.internal && { cwd: current.cwd, capabilities: current.capabilities }),
+            });
           }
         }
         reply(res, 200, { routes });
