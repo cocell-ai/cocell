@@ -123,6 +123,7 @@ export interface ProjectInfo {
   device: string;
   project: string;
   cwd: string;
+  aliasFor?: string;
   commands: string[];
   online: boolean;
   lifecycle?: ProjectLifecycle;

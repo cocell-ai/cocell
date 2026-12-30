@@ -107,6 +107,9 @@ Install the latest official CLI release in the current user's managed CoCell ins
   ['restart', `cocell restart
 
 Restart the local Connector managed by Linux user systemd.`],
+  ['workspace', `cocell workspace weekly enable|disable|status
+
+Manage weekly workspaces on the running local Connector. Weeks start Monday in Asia/Shanghai.`],
   ['job', jobHelp],
 ]);
 const usage =
@@ -138,6 +141,16 @@ async function main() {
   if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
   if (command === 'update' && !args.length) return (await import('./cli-update.ts')).updateCli();
   if (command === 'restart' && !args.length) return (await import('./device.ts')).restartConnector();
+  if (command === 'workspace' && args.length === 2 && args[0] === 'weekly' &&
+      ['enable', 'disable', 'status'].includes(args[1])) {
+    const socket = (await import('./local-socket.ts')).localClientSocket();
+    const { daemonApi } = await import('./api.ts');
+    const endpoint = 'local/workspace/weekly';
+    const status = args[1] === 'status' ? await daemonApi(socket, endpoint)
+      : await daemonApi(socket, endpoint, 'POST', { enabled: args[1] === 'enable' });
+    console.log(JSON.stringify(status, null, 2));
+    return;
+  }
   if (command === 'job') return (await import('./job-cli.ts')).jobs(args);
   if (command === 'exec') {
     const tty = args[0] === '-it';

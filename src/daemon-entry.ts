@@ -67,6 +67,18 @@ export async function startDaemon(options: {
           return reply(res, 200, {});
         }
       }
+      if (path === '/v1/local/workspace/weekly') {
+        if (req.method === 'GET') return reply(res, 200, local.weekly.status());
+        if (req.method === 'POST') {
+          const { enabled } = await input(req);
+          if (typeof enabled !== 'boolean') throw new Problem(400, 'Expected a weekly workspace setting');
+          try {
+            return reply(res, 200, local.weekly.set(enabled));
+          } catch (error) {
+            throw new Problem(409, error instanceof Error ? error.message : 'Weekly workspace update failed');
+          }
+        }
+      }
       if (req.method === 'GET' && path === '/v1/me') {
         const identity = remote.identity(caller.signal);
         return reply(res, 200, identity ? await identity : local.identity());

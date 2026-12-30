@@ -16,11 +16,13 @@ import type { ProjectFileOutput } from './project-files.ts';
 import { performProjectOperation, type ProjectOperation } from './project-operation.ts';
 import { lifecycle } from './projects.ts';
 import { deviceAcpTarget, deviceExecTarget } from './transport.ts';
+import { weeklyWorkspace } from './weekly-workspace.ts';
 
 export async function daemonLocal(previewPorts?: boolean) {
   const driver = await lifecycle(undefined, host(registeredProjects(), previewPorts, configuredDeviceCommands()),
     lifecycleDir, workspacesDir);
   const workspace = () => deviceAcpWorkspace(driver.deviceCommands);
+  const weekly = weeklyWorkspace();
   const startedAt = new Date().toISOString();
   let scan: NodeJS.Timeout | undefined;
   let refresh: Promise<Project[]> | undefined;
@@ -63,6 +65,7 @@ export async function daemonLocal(previewPorts?: boolean) {
     const ports = driver.preview?.ports(project);
     return {
       device: 'local', project: project.name, cwd: project.cwd, commands: [...project.commands.keys()],
+      aliasFor: project.aliasFor,
       lifecycle: project.lifecycle, online: true,
       ...(files || ports ? { capabilities: { files, ports } } : {}),
     };
@@ -95,9 +98,15 @@ export async function daemonLocal(previewPorts?: boolean) {
 
   return {
     driver,
+    weekly,
     start() {
       // Keep lifecycle time-based operations running even when no CLI is connected.
-      scan = setInterval(() => { void projects().catch(() => {}); }, 1000);
+      const update = () => {
+        weekly.refresh();
+        void projects().catch(() => {});
+      };
+      update();
+      scan = setInterval(update, 1000);
     },
     close() {
       clearInterval(scan);
@@ -137,7 +146,8 @@ export async function daemonLocal(previewPorts?: boolean) {
         (agent) => ({ device: 'local', project: deviceAcpTarget, agent, cwd: work.cwd }))] : routes;
     },
     async prepareAcp(name: string, agent: string) {
-      const project = name === deviceAcpTarget ? workspace() : await find(name);
+      const requested = name === deviceAcpTarget ? workspace() : await find(name);
+      const project = requested?.aliasFor ? await find(requested.aliasFor) : requested;
       if (!project) throw new Problem(404, 'Unknown ACP route');
       const path = acpCommands(project, driver.deviceCommands).get(agent);
       if (!path) throw new Problem(404, 'Unknown ACP route');

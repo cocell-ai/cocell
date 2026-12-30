@@ -10,6 +10,7 @@ import type { ProjectFileOutput } from '../project-files.ts';
 export interface Project {
   name: string;
   cwd: string;
+  aliasFor?: string;
   commands: Map<string, string>;
   lifecycle?: ProjectLifecycle;
 }
