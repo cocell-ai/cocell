@@ -127,7 +127,7 @@ export async function daemonLocal(previewPorts?: boolean) {
         createdAt: startedAt, lastSeenAt: startedAt, revokedAt: null };
     },
     async listProjects() {
-      return (await projects()).map(describe);
+      return (await projects()).filter((project) => !project.internal).map(describe);
     },
     async inspectProject(_device: string, name: string) {
       return describe(await find(name));
@@ -140,7 +140,9 @@ export async function daemonLocal(previewPorts?: boolean) {
     service,
     async acpRoutes() {
       const routes = (await projects()).flatMap((project) => Array.from(acpCommands(project, driver.deviceCommands).keys(),
-        (agent) => ({ device: 'local', project: project.name, agent })));
+        (agent) => ({ device: 'local', project: project.name, agent,
+          ...(project.internal && { cwd: project.cwd, capabilities: describe(project).capabilities }),
+        })));
       const work = workspace();
       return work ? [...routes, ...Array.from(work.commands.keys(),
         (agent) => ({ device: 'local', project: deviceAcpTarget, agent, cwd: work.cwd }))] : routes;

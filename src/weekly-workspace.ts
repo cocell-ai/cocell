@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { configDir, readPrivate, workspacesDir, writePrivate } from './config.ts';
-import { registerProject } from './device.ts';
+import { registerProject, setWorkspaceRegistration } from './device.ts';
 import { statPath } from './local-socket.ts';
 
 const settings = join(configDir, 'weekly-workspace.json');
@@ -58,15 +58,20 @@ export function weeklyWorkspace() {
     if (next === current) return;
     const before = nameOfWeek(date - 7 * day);
     privateDirectory(root);
-    for (const name of [next, before]) {
-      const cwd = join(root, name);
-      privateDirectory(cwd);
-      registerProject({ name, cwd });
+    for (const [alias, name] of [['pre-week', before], ['cur-week', next]]) {
+      const directory = join(root, name);
+      privateDirectory(directory);
+      updateLink(alias, name);
+      registerProject({ name: alias, cwd: join(root, alias) }, { name, cwd: directory });
+      // Earlier releases registered the directory separately. Keep those IDs available for existing conversations.
+      setWorkspaceRegistration(name, directory, true, now);
     }
-    updateLink('pre-week', before);
-    registerProject({ name: 'pre-week', cwd: join(root, 'pre-week') });
-    updateLink('cur-week', next);
-    registerProject({ name: 'cur-week', cwd: join(root, 'cur-week') });
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !weekName.test(entry.name) || entry.name >= before) continue;
+      const cwd = join(root, entry.name);
+      registerProject({ name: entry.name, cwd });
+      setWorkspaceRegistration(entry.name, cwd, false, now);
+    }
     current = next;
     previous = before;
   }

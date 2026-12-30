@@ -21,12 +21,16 @@ import { validName } from './transport.ts';
 
 const projectsDir = join(configDir, 'projects');
 
+type DirectoryBinding = { name: string; cwd: string };
+
 type Registration = {
   name: string;
   cwd: string;
   commands: { name: string; path: string }[];
   link?: true;
-  bindings?: { name: string; cwd: string }[];
+  internal?: true;
+  completedAt?: number;
+  bindings?: DirectoryBinding[];
 };
 
 function readJSON(file: string) {
@@ -58,7 +62,14 @@ export function registeredProjects() {
         const path = join(projectsDir, file);
         const item = readJSON(path) as Registration | undefined;
         if (!item || item.name + '.json' !== file) return [];
-        if (item.link !== true) return hostProjects([item]);
+        if (item.link !== true) {
+          const [project] = hostProjects([item]);
+          if (item.internal === true) project.internal = true;
+          if (typeof item.completedAt === 'number' && Number.isSafeInteger(item.completedAt)) project.lifecycle = {
+            status: 'completed', completedAt: item.completedAt, managed: false,
+          };
+          return [project];
+        }
         links.push({ file: path, entry: item });
       } catch {
         // Withdraw this project until its registration and directory are valid again.
@@ -73,11 +84,16 @@ export function registeredProjects() {
       const availableBindings = [];
       for (const binding of bindings) {
         try {
-          const [project] = hostProjects([{ ...binding, commands: entry.commands }]);
-          if (project.cwd === binding.cwd && !projects.some(({ name }) => name === project.name)) {
-            projects.push(project);
-            availableBindings.push(project);
+          const known = projects.find(({ name }) => name === binding.name);
+          if (known) {
+            if (!known.aliasFor && known.cwd === binding.cwd) availableBindings.push(known);
+            continue;
           }
+          const [project] = hostProjects([{ ...binding, commands: entry.commands }]);
+          if (project.cwd !== binding.cwd) continue;
+          project.internal = true;
+          projects.push(project);
+          availableBindings.push(project);
         } catch { /* A binding is available again when its original directory returns. */ }
       }
       try {
@@ -86,7 +102,7 @@ export function registeredProjects() {
           project.commands.size === alias.commands.size &&
           [...alias.commands].every(([name, path]) => project.commands.get(name) === path));
         if (!target) {
-          target = { ...alias, name: 'workspace-' + randomUUID() };
+          target = { ...alias, name: 'workspace-' + randomUUID(), internal: true };
           writePrivate(file, JSON.stringify({ ...entry, bindings: [...bindings, { name: target.name, cwd: target.cwd }] }) + '\n');
           projects.push(target);
         }
@@ -132,7 +148,20 @@ export function unregisterProject(name: unknown) {
   unlinkSync(join(projectsDir, name + '.json'));
 }
 
-export function registerProject(data: Record<string, unknown>) {
+export function setWorkspaceRegistration(name: string, cwd: string, internal: boolean, now: number) {
+  if (!validName(name)) throw Error('Invalid workspace name');
+  const file = join(projectsDir, name + '.json');
+  const entry = readJSON(file) as Registration | undefined;
+  if (!entry || entry.name !== name || entry.cwd !== cwd || entry.link) return;
+  const next = { ...entry,
+    internal: internal ? true as const : undefined,
+    completedAt: internal ? undefined : entry.completedAt ?? now,
+  };
+  if (entry.internal !== next.internal || entry.completedAt !== next.completedAt)
+    writePrivate(file, JSON.stringify(next, null, 2) + '\n');
+}
+
+export function registerProject(data: Record<string, unknown>, binding?: DirectoryBinding) {
   if (typeof data.cwd !== 'string' || !data.cwd.startsWith('/') ||
       (data.name !== undefined && !validName(data.name)) ||
       (data.commands !== undefined && (!Array.isArray(data.commands) || !data.commands.every((item) => typeof item === 'string'))))
@@ -141,6 +170,8 @@ export function registerProject(data: Record<string, unknown>) {
   const cwd = realpathSync(requested);
   const link = cwd !== requested;
   const name = (data.name as string | undefined) ?? basename(link ? requested : cwd);
+  if (binding && (!link || !validName(binding.name) || binding.name === name || binding.cwd !== cwd))
+    throw Error('Invalid directory binding');
   const commands = ((data.commands as string[] | undefined) ?? ['pwd=/bin/pwd']).map((spec) => {
     const i = spec.indexOf('=');
     if (i <= 0) throw new Error('Expected --command NAME=/absolute/path');
@@ -150,13 +181,21 @@ export function registerProject(data: Record<string, unknown>) {
   hostProjects([entry]);
   for (const command of commands) accessSync(command.path, constants.X_OK);
   const file = join(projectsDir, name + '.json');
-  const existing = readJSON(file);
-  if (existing === undefined) createPrivate(file, JSON.stringify(entry, null, 2) + '\n');
-  else if (existing?.name !== name || existing.cwd !== entry.cwd || existing.link !== entry.link ||
+  const existing = readJSON(file) as Registration | undefined;
+  if (existing === undefined) {
+    if (binding) entry.bindings = [binding];
+    createPrivate(file, JSON.stringify(entry, null, 2) + '\n');
+  } else if (existing?.name !== name || existing.cwd !== entry.cwd || existing.link !== entry.link ||
       JSON.stringify(existing.commands) !== JSON.stringify(commands))
     throw new Error(
       'Project name already registered. Use another --name or remove the old registration.',
     );
+  else if (binding) {
+    const registered = existing.bindings?.find(({ name }) => name === binding.name);
+    if (registered && registered.cwd !== binding.cwd) throw Error('Directory binding already registered');
+    if (!registered)
+      writePrivate(file, JSON.stringify({ ...existing, bindings: [...existing.bindings ?? [], binding] }, null, 2) + '\n');
+  }
   return { name, commands: commands.map((c) => c.name) };
 }
 
