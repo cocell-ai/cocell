@@ -3,14 +3,13 @@ import { isAbsolute } from 'node:path';
 import { validProjectFilePath } from './project-files.ts';
 import { isProjectAction, type ProjectOperation } from './project-operation.ts';
 import { validPort, validServicePath, type PreviewRequest } from './preview-stream.ts';
-import { deviceAcpTarget, validExecTarget, validName } from './transport.ts';
+import { validExecTarget, validName } from './transport.ts';
 
 type ProjectPath = { project: string; cwd: string; path: string };
 export type PreviewOpen = (ProjectPath & { kind: 'file'; download: boolean }) |
   (ProjectPath & { kind: 'service'; port: number });
 export type ConnectorRequest =
   | { kind: 'exec'; project: string; command: string }
-  | { kind: 'acp'; project: string; cwd: string; agent: string }
   | PreviewOpen
   | ({ kind: 'projectOperation' } & ProjectOperation);
 
@@ -27,9 +26,6 @@ export function readConnectorRequest(text: string): (ConnectorRequest & { ticket
   const fields = Object.keys(payload).length;
   if (kind === 'exec' && fields === 1 && validExecTarget(project) && validName(payload.command))
     return { kind, ticket, project, command: payload.command };
-  if (kind === 'acp' && (project === deviceAcpTarget || validName(project)) && fields === 2 &&
-      validName(payload.agent) && typeof payload.cwd === 'string' && isAbsolute(payload.cwd) && !payload.cwd.includes('\0'))
-    return { kind, ticket, project, cwd: payload.cwd, agent: payload.agent };
   if (!validName(project)) return;
   if (kind === 'projectOperation' && fields === 1 && isProjectAction(payload.action))
     return { kind, ticket, project, action: payload.action };

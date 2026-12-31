@@ -42,13 +42,13 @@ Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
     `cocell connector [--server URL] [--pair | --token -] [--background] [--preview-ports|--no-preview-ports]
 cocell connector --config CONFIG.json
 
-Provides network ACP for registered agents and exec for commands.
+Provides discovery and remote command execution.
 Run without arguments to use the local Connector and any saved Server registration.
 Use --server URL --pair to register a device or --server URL --token - to read an existing device token.
 --background enables cocell-connector.service on Linux user systemd.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
 Host port preview connects to this device's 127.0.0.1 and is enabled by default.
-Register Codex, Claude Code or other ACP adapters as acp or *-acp command aliases.
+Register device commands and project directories to make them available remotely.
 Host CONFIG.json (default)
 {
   "projects": [
