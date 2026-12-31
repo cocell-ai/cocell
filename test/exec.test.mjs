@@ -127,7 +127,7 @@ async function fixture(t, previousDevice) {
   }
   assert.equal(await login(web), 0);
   const key = await issue('create');
-  const listed = async () => JSON.parse((await run('list')).stdout).filter((project) => project.device === 'dev').length;
+  const listed = async () => JSON.parse((await run('list')).stdout).filter((project) => project.device === 'dev' && project.project !== '@device').length;
   await eventually(async () => {
     try {
       return (await listed()) === 0;
@@ -367,6 +367,10 @@ test(
       'sh=/bin/sh',
     );
     await eventually(async () => (await listed()) === 1);
+    const localDevice = JSON.parse((await run('project', 'inspect', 'local/@device')).stdout);
+    const remoteDevice = JSON.parse((await run('project', 'inspect', 'dev/@device')).stdout);
+    assert.equal(localDevice.cwd, join(dir, 'config', 'cocell', 'lifecycle', 'workspaces'));
+    assert.equal(remoteDevice.cwd, join(dir, 'remote-lifecycle', 'workspaces'));
     assert.equal(JSON.parse((await run('project', 'inspect', 'local/app')).stdout).cwd, workspace);
     assert.equal((await run('exec', 'local/app', '--', 'pwd')).stdout.trim(), workspace);
     const service = createServer((_, res) => res.end('preview ok'));
@@ -502,7 +506,7 @@ test(
     await eventually(async () => (await listed()) === 0);
     updated.kill();
     await updated.done;
-    assert.deepEqual(JSON.parse((await run('list')).stdout).map((project) => project.device), ['local']);
+    assert.deepEqual(JSON.parse((await run('list')).stdout).filter((project) => project.project !== '@device').map((project) => project.device), ['local']);
     assert.equal(JSON.parse((await run('device', 'list')).stdout).find((item) => item.id === 'dev').online, false);
     assert.equal(await login(next), 1);
     assert.equal(JSON.parse((await run('whoami')).stdout).kind, 'web');

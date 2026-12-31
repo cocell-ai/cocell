@@ -1,7 +1,7 @@
 import { request as http, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
 import { request as https } from 'node:https';
 import type { Duplex } from 'node:stream';
-import { connectionOptions, token, validName, type RemoteConnection } from './transport.ts';
+import { connectionOptions, token, validExecTarget, validName, type RemoteConnection } from './transport.ts';
 import { loadClientConfig } from './client.ts';
 import { centerPreviewTarget, proxyDaemonService } from './daemon-preview.ts';
 import { Problem } from './management.ts';
@@ -185,7 +185,9 @@ function projectTarget(target: string) {
 }
 
 export function inspectProject(target: string, socketPath?: string) {
-  projectTarget(target);
+  const parts = target.split('/');
+  if (parts.length !== 2 || !validName(parts[0]) || !validExecTarget(parts[1]))
+    throw Error('Expected DEVICE/PROJECT');
   return businessApi<ProjectInfo>('projects/' + target, socketPath);
 }
 

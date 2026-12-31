@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Change, Identity, Store } from './store.ts';
-import { validName, validToken } from './transport.ts';
+import { validExecTarget, validName, validToken } from './transport.ts';
 import { isProjectAction, type ProjectOperation, type ProjectResult } from './project-operation.ts';
 import { validProjectFilePath } from './project-files.ts';
 
@@ -86,7 +86,7 @@ export async function manageProjects(
   const method = req.method;
   const count = parts.length;
   const missing = new Problem(404, 'Unknown endpoint');
-  if (version !== 'v1' || resource !== 'projects' || !parts.every(validName)) throw missing;
+  if (version !== 'v1' || resource !== 'projects' || !parts.every((part, index) => index === 3 && method === 'GET' ? validExecTarget(part) : validName(part))) throw missing;
   if (
     method === 'GET' &&
     action === 'files' &&

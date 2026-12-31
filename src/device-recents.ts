@@ -24,7 +24,7 @@ function sessionId(device: string, value: unknown) {
   if (namespace !== 's' || owner !== device || !validName(agent) || !encodedSid || rest.length) return;
   try {
     const sid = decodeURIComponent(encodedSid);
-    if (sid.length <= 512 && encodeURIComponent(sid) === encodedSid) return sid;
+    if (sid && sid.length <= 512 && encodeURIComponent(sid) === encodedSid) return { sid, agent };
   } catch {}
 }
 
@@ -78,7 +78,8 @@ export async function execRecents(device: string, currentProjects: () => Iterabl
     const find = (id: unknown) => {
       if (!sessionId(device, id)) throw invalid();
       const row = db.prepare('SELECT * FROM web_recent_sessions WHERE id = ?').get(id as string) as Recent | undefined;
-      return row && permitted(row) ? row : undefined;
+      const parsed = sessionId(device, row?.id);
+      return row && parsed && parsed.sid === row.sid && permitted(row) ? { ...row, agent: parsed.agent } : undefined;
     };
     if (operation === 'find') {
       result = { row: find(input.id) };
@@ -101,12 +102,17 @@ export async function execRecents(device: string, currentProjects: () => Iterabl
         ${compatibleLifecycle}
         ORDER BY r.${sort} DESC, r.id LIMIT ?
       `).all(JSON.stringify(visible), limit + 1);
-      result = { rows: rows.slice(0, limit), more: rows.length > limit,
+      const visibleRows = (rows as Recent[]).flatMap((row) => {
+        const parsed = sessionId(device, row.id);
+        return parsed && parsed.sid === row.sid ? [{ ...row, agent: parsed.agent }] : [];
+      });
+      result = { rows: visibleRows.slice(0, limit), more: rows.length > limit,
         row: selected === undefined ? undefined : find(selected) };
     } else {
       const row = input.row as Recent | undefined;
       if (!row || typeof row !== 'object' || typeof row.sid !== 'string' ||
-          sessionId(device, row.id) !== row.sid || typeof row.target !== 'string' ||
+          sessionId(device, row.id)?.sid !== row.sid || sessionId(device, row.id)?.agent !== row.agent ||
+          typeof row.target !== 'string' ||
           typeof row.cwd !== 'string' || !validName(row.agent) ||
           typeof row.title !== 'string' || row.title.length > 4096 ||
           !validTime(row.updated) || (row.created !== undefined && !validTime(row.created))) throw invalid();
@@ -117,10 +123,11 @@ export async function execRecents(device: string, currentProjects: () => Iterabl
         ON CONFLICT (id) DO UPDATE SET
           title = CASE WHEN excluded.updated >= web_recent_sessions.updated OR web_recent_sessions.title = ''
             THEN coalesce(nullif(excluded.title, ''), web_recent_sessions.title) ELSE web_recent_sessions.title END,
+          agent = excluded.agent,
           created = min(excluded.created, web_recent_sessions.created),
           updated = max(excluded.updated, web_recent_sessions.updated)
         WHERE excluded.target = web_recent_sessions.target AND excluded.cwd = web_recent_sessions.cwd
-          AND excluded.agent = web_recent_sessions.agent AND excluded.sid = web_recent_sessions.sid
+          AND excluded.sid = web_recent_sessions.sid
       `).run(row.id, row.target, row.cwd, row.agent, row.sid, row.title, row.created ?? row.updated, row.updated);
       if (!saved.changes) throw new DriverError('Native session is already bound to another project');
       result = {};
