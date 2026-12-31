@@ -17,6 +17,9 @@ importers:
       postgres:
         specifier: ^3.4.11
         version: 3.4.11
+      smol-toml:
+        specifier: 1.4.2
+        version: 1.4.2
       ws:
         specifier: ^8.23.2
         version: 8.23.2
@@ -92,6 +95,10 @@ packages:
 
   setprototypeof@1.2.0:
     resolution: {integrity: sha512-E5LDX7Wrp85Kil5bhZv46j8jOeboKq5JMmYM3gVGdGH8xFpPWXUMsNrlODCrkoxMEeNi/XZIwuRvY4XNwYMJpw==}
+
+  smol-toml@1.4.2:
+    resolution: {integrity: sha512-rInDH6lCNiEyn3+hH8KVGFdbjc099j47+OSgbMrfDYX1CmXLfdKd7qi6IfcWj2wFxvSVkuI46M+wPGYfEOEj6g==}
+    engines: {node: '>= 18'}
 
   statuses@2.0.2:
     resolution: {integrity: sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw==}
@@ -176,6 +183,8 @@ snapshots:
   postgres@3.4.11: {}
 
   setprototypeof@1.2.0: {}
+
+  smol-toml@1.4.2: {}
 
   statuses@2.0.2: {}
 

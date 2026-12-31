@@ -101,6 +101,12 @@ Configured command aliases take priority over executables on the Connector PATH.
 Example: cocell exec laptop/app -- pwd
 ${clientHelp}`,
   ],
+  ['manager', `cocell manager enable [--files] [--terminal]
+cocell manager disable
+
+Register or remove device maintenance for the signed-in Web administrator.
+Requires the managed Linux CLI installation. File access and interactive shells are opt-in.
+Run cocell restart after changing the registration. Disabling leaves scheduled updates in place.`],
   ['update', `cocell update
 
 Install the latest official CLI release in the current user's managed CoCell installation.`],
@@ -139,6 +145,7 @@ async function main() {
   if (command === 'project')
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
+  if (command === 'manager') return (await import('./manager/main.ts')).manager(args);
   if (command === 'update' && !args.length) return (await import('./cli-update.ts')).updateCli();
   if (command === 'restart' && !args.length) return (await import('./device.ts')).restartConnector();
   if (command === 'workspace' && args.length === 2 && args[0] === 'weekly' &&
