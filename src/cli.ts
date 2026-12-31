@@ -104,8 +104,8 @@ ${clientHelp}`,
   ['manager', `cocell manager enable [--files] [--terminal]
 cocell manager disable
 
-Register or remove device maintenance for the signed-in Web administrator.
-Requires the managed Linux CLI installation. File access and interactive shells are opt-in.
+Managed Linux installations enable maintenance for the Web administrator by default.
+Use disable to opt out across upgrades. Enable resets file and terminal access to the flags supplied.
 Run cocell restart after changing the registration. Disabling leaves scheduled updates in place.`],
   ['update', `cocell update
 

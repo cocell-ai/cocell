@@ -1,3 +1,4 @@
+import { readPrivate } from '../config.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
@@ -42,8 +43,6 @@ export const pathEnv = [
   '/bin',
   process.env.PATH,
 ].join(':');
-process.env.PATH = pathEnv;
-process.umask(0o077);
 export function ensure(dir: string) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
@@ -68,8 +67,13 @@ export function json(path: string) {
 export function save(path: string, data: unknown) {
   atomic(path, JSON.stringify(data, null, 2) + '\n');
 }
-export const config = () =>
-  json(join(root, 'access.json')) as { enabled?: boolean; files?: boolean; terminal?: boolean };
+export function config() {
+  const data = readPrivate(join(root, 'access.json'));
+  if (data === undefined) return { enabled: true, files: false, terminal: false };
+  const value = JSON.parse(data);
+  const enabled = value?.enabled === true;
+  return { enabled, files: enabled && value.files === true, terminal: enabled && value.terminal === true };
+}
 export const run = async (file: string, args: string[], timeout = 5000) => {
   try {
     const child = promisify(execFile)(file, args, {

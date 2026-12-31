@@ -6,32 +6,27 @@ import { existsSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import {
-  atomic,
+  pathEnv,
   bin,
   check,
   cli,
   component,
   components,
   config,
-  ensure,
   Failure,
   home,
-  read,
   root,
   run,
   save,
   services,
 } from './base.ts';
+import { managerCommands } from './registration.ts';
 import { content, fileOp } from './content.ts';
 import { audit, enqueue, records, work } from './maintenance.ts';
 import { latest, overview, version, diagnostics } from './status.ts';
 
 function register(args: string[]) {
   check(process.platform === 'linux' && process.getuid?.() !== 0, '请以设备普通用户运行安装程序');
-  check(
-    [home, process.execPath].every((p) => /^\/[\w./-]+$/.test(p)),
-    '安装路径不能包含空格或特殊字符',
-  );
   const file = join(configDir, 'device-commands.json');
   const commands: { name: string; path: string }[] = JSON.parse(readPrivate(file) ?? '[]');
   check(Array.isArray(commands), '设备命令配置无效');
@@ -53,21 +48,9 @@ function register(args: string[]) {
     existsSync(cli) && realpathSync(cli) === realpathSync(process.argv[1]),
     '请使用 ~/.local/bin/cocell 启用设备管理',
   );
-  ensure(root);
-  const shim = (file: string, line: string) => atomic(file, '#!/bin/sh\nexec ' + line + '\n', 0o700);
-  check(!existsSync(manager) || read(manager).includes(cli + ' manager --stdio'), '保留已有管理命令');
-  shim(manager, process.execPath + ' ' + cli + ' manager --stdio');
-  if (!prev) commands.push({ name: 'cocell-manager', path: manager });
-  for (const name of ['codex-app-server', 'claude-app-server']) {
-    if (commands.some((c) => c.name === name)) continue;
-    const path = join(root, name);
-    shim(
-      path,
-      name === 'codex-app-server'
-        ? bin + '/codex app-server proxy --sock ' + home + '/.codex/cocell-app-server.sock'
-        : process.execPath + ' ' + root + '/host/node_modules/claude-app-server/src/main.ts proxy',
-    );
-    commands.push({ name, path });
+  const paths = new Map(commands.map(({ name, path }) => [name, path]));
+  for (const [name, path] of managerCommands(paths)) {
+    if (!paths.has(name)) commands.push({ name, path });
   }
   save(join(root, 'access.json'), {
     enabled: true,
@@ -209,6 +192,8 @@ async function terminal(lines: AsyncIterable<string>) {
   }
 }
 export async function manager(args: string[]) {
+  process.env.PATH = pathEnv;
+  process.umask(0o077);
   if (
     (args[0] === 'enable' && args.slice(1).every((a) => ['--terminal', '--files'].includes(a))) ||
     (args[0] === 'disable' && args.length === 1)

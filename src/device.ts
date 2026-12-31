@@ -14,6 +14,7 @@ import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { daemonApi } from './api.ts';
 import { configDir, createPrivate, readPrivate, systemConfigDir, writePrivate } from './config.ts';
+import { addDefaultManager } from './manager/registration.ts';
 import { cliLink, managedCliEntry } from './cli-update.ts';
 import { hostProjects } from './drivers/host.ts';
 import { commands } from './drivers/driver.ts';
@@ -46,6 +47,7 @@ function readJSON(file: string) {
 export function configuredDeviceCommands() {
   const paths = commands(readJSON(join(configDir, 'device-commands.json')) ?? []);
   for (const path of paths.values()) accessSync(path, constants.X_OK);
+  addDefaultManager(paths);
   return paths;
 }
 
