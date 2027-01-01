@@ -11,6 +11,7 @@ import {
   unlinkSync,
   mkdtempSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -25,6 +26,8 @@ import {
   ensure,
   Failure,
   home,
+  hostEntry,
+  hostPath,
   json,
   pathEnv,
   read,
@@ -69,7 +72,6 @@ const jobs = join(root, 'jobs');
 const rollback = (c: Component) => join(root, c + '.rollback.json');
 const link = (c: Component) => (c === 'host' ? join(root, 'host') : join(bin, c));
 const jobFile = (id: string) => join(jobs, id + '.json');
-const hostPath = join(root, 'host/node_modules/claude-app-server/src/main.ts');
 const drop = (c: Component) => join(units, services[c] + '.service.d', '70-cocell-' + c + '.conf');
 const unit = (c: Component) => join(units, services[c] + '.service');
 const managed = '# Managed by cocell-manager\n';
@@ -107,7 +109,7 @@ async function schedule(c: Component, on: boolean) {
   await ctl('enable', '--now', timer);
 }
 const validVersion = (c: Component, v: string) =>
-  c === 'codex' || c === 'claude' ? /^\d{1,4}\.\d{1,4}\.\d{1,6}$/.test(v) : /^[a-f0-9]{40}$/.test(v);
+  c in packages ? /^\d{1,4}\.\d{1,4}\.\d{1,6}$/.test(v) : /^[a-f0-9]{40}$/.test(v);
 const unitName = (id: string) => 'cocell-maintenance-' + id;
 function report(job: Job, status: string, message: string) {
   Object.assign(job, { status, message, updated: Date.now() });
@@ -152,6 +154,8 @@ export async function enqueue(input: any) {
     !(c === 'cocell' && ['install', 'remove', 'stop', 'disable'].includes(action)),
     '不能远程断开唯一管理通道',
   );
+  check(services[c] || !['start', 'stop', 'restart', 'enable', 'disable'].includes(action),
+    '按需启动的组件没有独立服务');
   check(!v || (typeof v === 'string' && validVersion(c, v)), '请使用正式版本或完整发布 SHA');
   ensure(jobs);
   const job: Job = {
@@ -220,48 +224,62 @@ async function download(url: string, max: number) {
   }
   return Buffer.concat(parts);
 }
+async function install(c: Component, v: string, tmp: string) {
+  const args = [
+    'install',
+    '--no-audit',
+    '--no-fund',
+    '--prefix',
+    tmp,
+    '--registry=https://registry.npmjs.org',
+  ];
+  if (c === 'cocell') {
+    const url = 'https://github.com/' + repos.cocell + '/releases/download/cli-' + v + '/cocell-cli.tgz';
+    const checksum = (await download(url + '.sha256', 1024)).toString().trim().split(/\s/)[0];
+    const bytes = await download(url, 32 << 20);
+    check(createHash('sha256').update(bytes).digest('hex') === checksum, 'CoCell 发布包校验失败');
+    const file = join(tmp, 'release.tgz');
+    atomic(file, bytes);
+    await run('npm', [...args, file], 180000);
+    unlinkSync(file);
+  } else if (c === 'host') {
+    await run(
+      'npm',
+      [...args, '--ignore-scripts', ...(read(drop('claude')).startsWith(managed) ? ['--omit=optional'] : []),
+        'https://codeload.github.com/' + repos.host + '/tar.gz/' + v],
+      600000,
+    );
+    // Node's native TypeScript loader refuses sources below node_modules.
+    // Keep npm's dependency tree in place and run the app from its own root.
+    renameSync(join(tmp, 'node_modules/claude-app-server'), join(tmp, 'claude-app-server'));
+    check(existsSync(join(tmp, hostEntry)), 'Claude 服务包缺少入口');
+  } else {
+    await run('npm', [...args, packages[c] + '@' + v], 180000);
+  }
+}
 async function prepare(c: Component, v: string) {
   check(validVersion(c, v), '不支持的发布版本');
-  const parent = c === 'cocell' ? join(home, '.local/share/cocell/client') : join(root, 'packages', c);
+  // Old host packages kept the entry under node_modules. Never reuse or mutate
+  // one of those directories when reinstalling the same commit.
+  const parent = c === 'cocell' ? join(home, '.local/share/cocell/client')
+    : c === 'host' ? join(root, 'packages/host/standalone') : join(root, 'packages', c);
   ensure(parent);
   const dest = join(parent, c === 'cocell' ? 'release-' + v : v);
   const rel =
     c === 'cocell' ? 'node_modules/@cocell/cli/dist/cli.js' : c === 'host' ? '' : 'node_modules/.bin/' + c;
   if (!existsSync(dest)) {
     const tmp = mkdtempSync(join(parent, '.staging-'));
-    const args = [
-      'install',
-      '--no-audit',
-      '--no-fund',
-      '--prefix',
-      tmp,
-      '--registry=https://registry.npmjs.org',
-    ];
-    if (c === 'cocell') {
-      const url = 'https://github.com/' + repos.cocell + '/releases/download/cli-' + v + '/cocell-cli.tgz';
-      const checksum = (await download(url + '.sha256', 1024)).toString().trim().split(/\s/)[0];
-      const bytes = await download(url, 32 << 20);
-      check(createHash('sha256').update(bytes).digest('hex') === checksum, 'CoCell 发布包校验失败');
-      const file = join(tmp, 'release.tgz');
-      atomic(file, bytes);
-      await run('npm', [...args, file], 180000);
-      unlinkSync(file);
-    } else if (c === 'host') {
-      await run(
-        'npm',
-        [...args, '--ignore-scripts', 'https://codeload.github.com/' + repos.host + '/tar.gz/' + v],
-        180000,
-      );
-      check(existsSync(join(tmp, 'node_modules/claude-app-server/src/main.ts')), 'Claude 服务包缺少入口');
-    } else {
-      await run('npm', [...args, packages[c] + '@' + v], 180000);
+    try {
+      await install(c, v, tmp);
+      renameSync(tmp, dest);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
-    renameSync(tmp, dest);
   }
   const path = join(dest, rel);
-  if (c === 'host')
-    await run(process.execPath, ['--check', join(path, 'node_modules/claude-app-server/src/main.ts')]);
-  else {
+  if (c === 'host') {
+    await run(process.execPath, ['--check', join(path, hostEntry)]);
+  } else {
     const out = await run(path, ['--version'], 15000);
     if (c !== 'cocell') check(out.match(/\d+\.\d+\.\d+/)?.[0] === v, '版本验证失败');
     else {
@@ -316,18 +334,19 @@ function capture(c: Component, v: string) {
   const file = link(c);
   const st = lstatSync(file, { throwIfNoEntry: false });
   check(!st || st.isSymbolicLink(), '当前路径不是软链接，无法安全切换');
-  return { version: v, path: st ? readlinkSync(file) : null, override: read(drop(c)), unit: read(unit(c)) };
+  return { version: v, path: st ? readlinkSync(file) : null,
+    override: services[c] ? read(drop(c)) : '', unit: services[c] ? read(unit(c)) : '' };
 }
 function restore(c: Component, old: ReturnType<typeof capture>) {
   point(link(c), old.path);
-  if (c !== 'cocell') {
+  if (services[c] && c !== 'cocell') {
     savedFile(drop(c), old.override);
     if (read(unit(c)).startsWith(managed) || (!existsSync(unit(c)) && old.unit.startsWith(managed)))
       savedFile(unit(c), old.unit);
   }
 }
 function setupService(c: Component) {
-  if (c === 'cocell') return;
+  if (!services[c] || c === 'cocell') return;
   const codex = c === 'codex';
   const server = codex
     ? link('codex') + ' app-server --listen unix://' + home + '/.codex/cocell-app-server.sock'
@@ -340,8 +359,8 @@ function setupService(c: Component) {
       managed +
         '[Unit]\nDescription=CoCell ' +
         services[c] +
-        '\n[Service]\nExecStart=' +
-        server +
+        '\n[Service]\nEnvironment=PATH=' + bin + ':' + dirname(process.execPath) +
+        ':/usr/local/bin:/usr/bin:/bin\nExecStart=' + server +
         '\nRestart=on-failure\nUMask=0077\n[Install]\nWantedBy=default.target\n',
     );
   }
@@ -360,7 +379,7 @@ async function ready(c: Component) {
 async function guard(job: Job) {
   if (job.mode === 'force' || ['start', 'enable', 'disable'].includes(job.action)) return;
   const c = job.component;
-  const targets: Component[] = c === 'cocell' ? ['codex', 'claude'] : [c];
+  const targets: Component[] = c === 'cocell' ? ['codex', 'claude', 'gemini'] : [c];
   for (;;) {
     const all = await Promise.all(targets.map((c) => sessions(c)));
     check(
@@ -391,7 +410,7 @@ async function perform(job: Job) {
   let target = '';
   if (action === 'update' || action === 'install') {
     job.version = job.version || (await latest(c));
-    if (job.version === current && action === 'update') return '已是目标版本';
+    if (job.version === current && action === 'update' && (c !== 'host' || existsSync(hostPath))) return '已是目标版本';
     report(job, 'running', '准备并验证独立安装目录');
     target = await prepare(c, job.version);
   }
@@ -410,6 +429,8 @@ async function perform(job: Job) {
   const old = capture(c, current);
   const previous = json(rollback(c));
   if (action === 'rollback') check(previous.version, '暂无可回退版本');
+  if (c === 'gemini' && old.path)
+    check(old.path.startsWith(root + '/packages/gemini/'), '保留已有 Gemini 软链接，请先手动迁移');
   if (action === 'remove') check(old.path?.startsWith(root + '/packages/'), '只能卸载由管理器安装的组件');
   if (c === 'codex' && before.exec)
     check(before.exec.includes(link(c)), '现有服务使用其他 Codex 路径，请先迁移');
@@ -418,7 +439,7 @@ async function perform(job: Job) {
       if (existsSync(join(units, 'timers.target.wants', timerBase(c) + '.timer'))) await schedule(c, false);
       if (before.state === 'active') await ctl('stop', services[c]);
       point(link(c), null);
-      savedFile(drop(c), '');
+      if (services[c]) savedFile(drop(c), '');
       if (old.unit.startsWith(managed) && c !== 'claude') {
         await ctl('disable', services[c]);
         unlinkSync(unit(c));
@@ -428,7 +449,7 @@ async function perform(job: Job) {
       point(link(c), target);
       setupService(c);
     }
-    if (c !== 'cocell') await ctl('daemon-reload');
+    if (services[c] && c !== 'cocell') await ctl('daemon-reload');
     if (action !== 'remove') {
       if (before.state === 'active' || c === 'cocell') await restart(c);
       else if (
@@ -441,11 +462,13 @@ async function perform(job: Job) {
       }
     }
     save(rollback(c), old);
-    return action === 'remove' ? '已解除安装，保留版本以便回退' : '版本切换完成';
+    const message = action === 'remove' ? '已解除安装，保留版本以便回退' : '版本切换完成';
+    return c !== 'cocell' && (!current || action === 'remove' || action === 'install' || action === 'rollback')
+      ? message + '，请在空闲时重启 Connector 刷新命令列表' : message;
   } catch {
     try {
       restore(c, old);
-      if (c !== 'cocell') await ctl('daemon-reload');
+      if (services[c] && c !== 'cocell') await ctl('daemon-reload');
       if (before.state === 'active') await restart(c);
     } catch {
       throw new Failure('切换及自动回退失败，请检查设备服务');

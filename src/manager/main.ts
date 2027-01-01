@@ -49,9 +49,8 @@ function register(args: string[]) {
     '请使用 ~/.local/bin/cocell 启用设备管理',
   );
   const paths = new Map(commands.map(({ name, path }) => [name, path]));
-  for (const [name, path] of managerCommands(paths)) {
-    if (!paths.has(name)) commands.push({ name, path });
-  }
+  managerCommands(paths);
+  if (!prev) commands.push({ name: 'cocell-manager', path: manager });
   save(join(root, 'access.json'), {
     enabled: true,
     files: args.includes('--files'),
@@ -86,6 +85,7 @@ async function handle(x: any) {
       return fileOp(x);
     case 'logs': {
       const c = component(x.component);
+      check(services[c], '按需启动的组件没有独立服务日志');
       const out = await run('journalctl', [
         '--user',
         '--no-pager',
@@ -124,7 +124,7 @@ async function handle(x: any) {
     }
     case 'probe': {
       const c = component(x.component);
-      check(c === 'codex' || c === 'claude', 'Agent 无效');
+      check(c === 'codex' || c === 'claude' || c === 'gemini', 'Agent 无效');
       const dir = mkdtempSync(join(tmpdir(), 'cocell-model-'));
       const prompt = 'No tools. Reply only COCELL_OK';
       try {
@@ -136,7 +136,9 @@ async function handle(x: any) {
             c,
             ...(c === 'codex'
               ? ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', prompt]
-              : ['-p', '--no-session-persistence', '--tools', '', '--', prompt]),
+              : c === 'gemini'
+                ? ['--approval-mode', 'plan', '-p', prompt]
+                : ['-p', '--no-session-persistence', '--tools', '', '--', prompt]),
           ],
           55000,
         );

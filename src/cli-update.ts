@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  lstatSync, mkdtempSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  lstatSync, mkdirSync, mkdtempSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
@@ -34,26 +34,37 @@ function hasPty(entry: string) {
   }
 }
 
-export async function updateCli() {
+// Also published as the standalone installer. Keep imports limited to Node built-ins.
+export async function updateCli(requested?: string, bootstrap = false) {
+  if (requested !== undefined && !/^[a-f0-9]{40}$/.test(requested))
+    throw Error('Expected the full 40-character CLI release SHA');
+  if (bootstrap) {
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    if (major < 22 || (major === 22 && minor < 18) || process.platform !== 'linux' || !process.getuid?.())
+      throw Error('Use a non-root Linux or WSL account with Node.js 22.18 or newer');
+    mkdirSync(dirname(cliLink), { recursive: true });
+    mkdirSync(releaseRoot, { recursive: true, mode: 0o700 });
+  }
   const link = lstatSync(cliLink, { throwIfNoEntry: false });
-  if (!link?.isSymbolicLink() || link.uid !== process.getuid?.())
+  if (link ? !link.isSymbolicLink() || link.uid !== process.getuid?.() : !bootstrap)
     throw Error('Use the original installer to update this CoCell installation');
-  const current = readlinkSync(cliLink);
+  const current = link && readlinkSync(cliLink);
   const root = lstatSync(releaseRoot);
-  if (!managedCliEntry(current) || !root.isDirectory() || root.uid !== process.getuid?.() || root.mode & 0o077)
+  if ((current !== undefined && !managedCliEntry(current)) || !root.isDirectory() || root.uid !== process.getuid?.() || root.mode & 0o077)
     throw Error('Expected an owner-only CoCell installation');
 
-  const release = await (await download('https://api.github.com/repos/' + repository + '/releases/latest')).json() as {
+  const endpoint = requested ? 'tags/cli-' + requested : 'latest';
+  const release = await (await download('https://api.github.com/repos/' + repository + '/releases/' + endpoint)).json() as {
     tag_name?: unknown; prerelease?: unknown; draft?: unknown;
   } | null;
   const tag = release?.tag_name;
   if (typeof tag !== 'string' || !/^cli-[a-f0-9]{40}$/.test(tag) ||
-      release?.prerelease !== false || release.draft !== false)
+      (requested && tag !== 'cli-' + requested) || release?.prerelease !== false || release.draft !== false)
     throw Error('Expected an official stable CoCell CLI release');
   const revision = tag.slice(4);
   const destination = join(releaseRoot, 'release-' + revision);
   const entry = join(destination, npmEntry);
-  if (current.startsWith(destination + '-local-')) {
+  if (!requested && current?.startsWith(destination + '-local-')) {
     console.log('This local build is based on the latest CoCell CLI release (' + tag + ')');
     return;
   }
@@ -83,7 +94,8 @@ export async function updateCli() {
       validateInstall(join(install, npmEntry), current);
       renameSync(install, destination);
     } else validateInstall(entry, current);
-    if (readlinkSync(cliLink) !== current) throw Error('CoCell installation changed during the update');
+    const now = lstatSync(cliLink, { throwIfNoEntry: false });
+    if (now?.ino !== link?.ino || (now && readlinkSync(cliLink) !== current)) throw Error('CoCell installation changed during the update');
     symlinkSync(entry, temporaryLink);
     renameSync(temporaryLink, cliLink);
     console.log('Installed CoCell CLI ' + tag);
@@ -93,7 +105,13 @@ export async function updateCli() {
   }
 }
 
-function validateInstall(entry: string, previous: string) {
+function validateInstall(entry: string, previous?: string) {
   execFileSync(process.execPath, [entry, '--version'], { timeout: 10000, stdio: 'ignore' });
-  if (hasPty(previous)) createRequire(entry)('node-pty');
+  if (previous && hasPty(previous)) createRequire(entry)('node-pty');
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args.length > 1) throw Error('Usage: node install.mjs [RELEASE_SHA]');
+  await updateCli(args[0], true);
 }

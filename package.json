@@ -1,10 +1,13 @@
 {
   "name": "@cocell/cli",
   "version": "0.1.0",
+  "license": "MIT",
+  "packageManager": "pnpm@10.33.4",
   "files": [
     "dist/*.js",
     "dist/manager/*.js",
-    "!dist/cocelld.js",
+    "dist/manager/gemini-acp.mjs",
+    "dist/build.json",
     "dist/api.d.ts",
     "dist/client.d.ts",
     "dist/transport.d.ts",
@@ -25,12 +28,13 @@
     "cocell": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc && chmod +x dist/cli.js",
+    "package:assets": "node scripts/package-assets.mjs",
     "typecheck": "tsc --noEmit",
     "cocell": "node src/cli.ts",
-    "install:cli": "pnpm build && node scripts/install-cli.mjs",
-    "test": "pnpm build && node --test test/*.test.mjs",
-    "prepack": "npm run build"
+    "install:cli": "pnpm build && pnpm package:assets && node scripts/install-cli.mjs",
+    "test": "pnpm build && pnpm package:assets && node --test test/*.test.mjs",
+    "prepack": "npm run build && npm run package:assets"
   },
   "dependencies": {
     "@fastify/send": "4.2.1",

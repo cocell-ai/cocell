@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { join, basename } from 'node:path';
-import { existsSync, realpathSync, statfsSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statfsSync } from 'node:fs';
 import { connect } from 'node:net';
 import WebSocket from 'ws';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -9,8 +9,10 @@ import {
   components,
   config,
   home,
+  hostPath,
   json,
   managerVersion,
+  managedGemini,
   maybe,
   read,
   root,
@@ -21,7 +23,7 @@ import {
 } from './base.ts';
 
 export type Session = { id: string; busy: boolean; pending: boolean };
-export const packages = { codex: '@openai/codex', claude: '@anthropic-ai/claude-code' };
+export const packages = { codex: '@openai/codex', claude: '@anthropic-ai/claude-code', gemini: '@google/gemini-cli' };
 export const repos = { host: 'cocell-ai/claude-app-server', cocell: 'cocell-ai/cocell' };
 export async function latest(c: Component): Promise<string> {
   const url =
@@ -33,6 +35,8 @@ export async function latest(c: Component): Promise<string> {
   const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
   check(r.ok, '版本源不可用');
   const d: any = await r.json();
+  if (c === 'cocell')
+    check(!d.draft && !d.prerelease && /^cli-[a-f0-9]{40}$/.test(d.tag_name), '无法确认 CLI 发布版本');
   const v = c === 'host' ? d.sha : c === 'cocell' ? d.tag_name?.replace(/^cli-/, '') : d.version;
   check(typeof v === 'string' && (/^[a-f0-9]{40}$/.test(v) || /^\d+\.\d+\.\d+$/.test(v)), '无法获取版本');
   return v;
@@ -45,7 +49,7 @@ export async function version(c: Component) {
   if (c === 'host') {
     const file = join(root, 'host');
     return existsSync(file)
-      ? basename(realpathSync(file))
+      ? (existsSync(hostPath) ? basename(realpathSync(file)) : 'external')
       : existsSync(join(home, '.local/share/cocell/native/main.ts'))
         ? 'external'
         : '';
@@ -135,6 +139,17 @@ export async function sessions(
   c: Component,
   service?: Awaited<ReturnType<typeof state>>,
 ): Promise<Session[] | null> {
+  if (c === 'gemini') {
+    // ACP exposes no status RPC. Treat every held Web writer as occupied
+    // while the Connector or Gemini package is being switched.
+    try {
+      const sockets = readFileSync('/proc/net/unix', 'utf8');
+      const prefix = '@cocell-gemini-' + process.getuid?.() + '-';
+      return sockets.split('\n').filter(line => line.includes(prefix)).map(line => ({
+        id: line.split(prefix)[1], busy: true, pending: false,
+      }));
+    } catch { return null; }
+  }
   const st = service ?? (await state(c));
   if (['missing', 'inactive', 'failed'].includes(st.state)) return [];
   if (st.state !== 'active') return null;
@@ -219,10 +234,11 @@ export async function overview() {
         return {
           id,
           version: v,
+          ...(id === 'gemini' && { managed: managedGemini() }),
           service,
           automatic: existsSync(join(units, 'timers.target.wants', 'cocell-auto-update-' + id + '.timer')),
           previous: json(join(root, id + '.rollback.json')).version,
-          sessions: id === 'codex' || id === 'claude' ? await sessions(id, st) : [],
+          sessions: id === 'gemini' ? null : id === 'codex' || id === 'claude' ? await sessions(id, st) : [],
         };
       }),
     ),
