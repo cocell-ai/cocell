@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { jobHelp } from './job-help.ts';
 
 const clientHelp = `Start cocell connector to use the CLI. For remote operations, run cocell login --server URL.
@@ -107,9 +107,10 @@ cocell manager disable
 Managed Linux installations enable maintenance for the Web administrator by default.
 Use disable to opt out across upgrades. Enable resets file and terminal access to the flags supplied.
 Run cocell restart after changing the registration. Disabling leaves scheduled updates in place.`],
-  ['update', `cocell update
+  ['update', `cocell update [RELEASE_SHA]
 
-Install the latest official CLI release in the current user's managed CoCell installation.`],
+Install the latest published CLI or switch to a specific release using its full 40-character SHA.
+Run cocell restart when the Connector is idle.`],
   ['restart', `cocell restart
 
 Restart the local Connector managed by Linux user systemd.`],
@@ -128,7 +129,9 @@ async function main() {
   if (!command || command === '--help') return console.log(usage);
   if (command === '--version' && !args.length) {
     const file = new URL('../package.json', import.meta.url);
-    return console.log(JSON.parse(readFileSync(file, 'utf8')).version);
+    const build = new URL('./build.json', import.meta.url);
+    const revision = existsSync(build) ? JSON.parse(readFileSync(build, 'utf8')).revision : 'local';
+    return console.log(JSON.parse(readFileSync(file, 'utf8')).version + '+' + revision);
   }
   if (args.length === 1 && args[0] === '--help' && help.has(command))
     return console.log(help.get(command));
@@ -146,7 +149,7 @@ async function main() {
     return (await import('./device.ts')).project(args, (await import('./local-socket.ts')).localClientSocket());
   if (command === 'connector') return (await import('./connector-command.ts')).connector(args);
   if (command === 'manager') return (await import('./manager/main.ts')).manager(args);
-  if (command === 'update' && !args.length) return (await import('./cli-update.ts')).updateCli();
+  if (command === 'update' && args.length <= 1) return (await import('./cli-update.ts')).updateCli(args[0]);
   if (command === 'restart' && !args.length) return (await import('./device.ts')).restartConnector();
   if (command === 'workspace' && args.length === 2 && args[0] === 'weekly' &&
       ['enable', 'disable', 'status'].includes(args[1])) {

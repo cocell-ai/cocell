@@ -24,10 +24,8 @@ if (previous && (!previous.isSymbolicLink() || !readlinkSync(target).startsWith(
 mkdirSync(bin, { recursive: true });
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const release = mkdtempSync(join(root, 'cli-'));
-cpSync('dist', join(release, 'dist'), {
-  recursive: true,
-  filter: (source) => source !== 'dist/cocelld.js',
-});
+cpSync('dist', join(release, 'dist'), { recursive: true });
+for (const folder of ['skills/cocell', 'sql']) cpSync(folder, join(release, folder), { recursive: true });
 cpSync('package.json', join(release, 'package.json'));
 cpSync('pnpm-lock.yaml', join(release, 'pnpm-lock.yaml'));
 execFileSync('pnpm', ['install', '--prod', '--no-optional', '--offline', '--frozen-lockfile'], {

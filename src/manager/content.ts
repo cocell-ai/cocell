@@ -16,7 +16,7 @@ function safe(path: string) {
   return path;
 }
 const restricted =
-  /(^|\/)(\.codex\/config\.toml|\.claude\/settings(?:\.local)?\.json|\.ssh|\.gnupg|\.aws|\.kube|\.env(?:\..*)?|\.netrc|\.npmrc|\.cocell|\.docker|\.git|\.local\/share\/cocell|\.config\/cocell|auth\.json|\.credentials\.json|\.claude\.json|\.bash_history|\.zsh_history|[^/]+\.(?:pem|key|p12))($|\/)/i;
+  /(^|\/)(\.gemini|\.codex\/config\.toml|\.claude\/settings(?:\.local)?\.json|\.ssh|\.gnupg|\.aws|\.kube|\.env(?:\..*)?|\.netrc|\.npmrc|\.cocell|\.docker|\.git|\.local\/share\/cocell|\.config\/cocell|auth\.json|\.credentials\.json|\.claude\.json|\.bash_history|\.zsh_history|[^/]+\.(?:pem|key|p12))($|\/)/i;
 export function fileOp(x: any) {
   check(config().files, '设备未启用文件管理');
   check(
@@ -59,12 +59,16 @@ export function fileOp(x: any) {
   return { revision: hash(data) };
 }
 function settings(c: string) {
-  check(c === 'codex' || c === 'claude', 'Agent 无效');
+  check(c === 'codex' || c === 'claude' || c === 'gemini', 'Agent 无效');
+  if (c === 'gemini') {
+    check(!process.env.GEMINI_CLI_HOME || resolve(process.env.GEMINI_CLI_HOME) === home,
+      '请在设备端管理自定义 GEMINI_CLI_HOME');
+  }
   const codex = c === 'codex';
-  const path = safe(join(home, codex ? '.codex/config.toml' : '.claude/settings.json'));
-  const mcp = codex ? path : safe(join(home, '.claude.json'));
+  const path = safe(join(home, '.' + c, codex ? 'config.toml' : 'settings.json'));
+  const mcp = c === 'claude' ? safe(join(home, '.claude.json')) : path;
   const doc: any = codex ? parse(read(path)) : json(path);
-  const other = codex ? doc : json(mcp);
+  const other = mcp === path ? doc : json(mcp);
   const servers = codex ? (doc.mcp_servers ??= {}) : (other.mcpServers ??= {});
   return { path, doc, mcp, servers, other, codex, revision: hash(read(path) + '\0' + read(mcp)) };
 }
@@ -88,10 +92,11 @@ function endpoint(value: unknown) {
     return '';
   }
 }
-function publicServer(s: any) {
+function publicServer(s: any, gemini: boolean) {
   if (!s || typeof s !== 'object') return null;
-  if (Object.keys(s).some((k) => !['url', 'type', 'command', 'args', 'enabled'].includes(k))) return null;
-  if (s.url && endpoint(s.url) && !s.command) return { url: s.url };
+  const key = gemini ? 'httpUrl' : 'url';
+  if (Object.keys(s).some((k) => ![key, 'type', 'command', 'args', 'enabled'].includes(k))) return null;
+  if (s[key] && endpoint(s[key]) && !s.command && (!s.type || s.type === 'http')) return { url: s[key] };
   if (typeof s.command !== 'string' || !/^[\w./-]+$/.test(s.command)) return null;
   // Never export command arguments: even unlabelled positional values may be credentials.
   if (s.args != null && (!Array.isArray(s.args) || s.args.length)) return null;
@@ -106,9 +111,11 @@ function writeSettings(file: string, obj: any, codex: boolean) {
 }
 export function content(x: any) {
   const { doc, path, codex, other, mcp, servers, revision } = settings(x.component);
-  const skills = safe(join(home, codex ? '.codex/skills' : '.claude/skills'));
+  const gemini = x.component === 'gemini';
+  const skills = safe(join(home, '.' + x.component, 'skills'));
+  const model = gemini ? doc.model?.name : doc.model;
   const provider = doc.model_provider;
-  const url = codex
+  const url = gemini ? undefined : codex
     ? (doc.model_providers?.[provider]?.base_url ?? doc.openai_base_url)
     : doc.env?.ANTHROPIC_BASE_URL;
   if (x.op === 'catalog') {
@@ -124,7 +131,7 @@ export function content(x: any) {
       : [];
     return {
       revision,
-      model: typeof doc.model === 'string' ? doc.model : '',
+      model: typeof model === 'string' ? model : '',
       url: endpoint(url),
       provider: codex ? provider : undefined,
       skills: names.map((name) => ({
@@ -135,8 +142,8 @@ export function content(x: any) {
         .filter(nameOk)
         .map((name) => ({
           name,
-          portable: !!publicServer(servers[name]),
-          type: servers[name]?.url ? 'HTTP' : 'stdio',
+          portable: !!publicServer(servers[name], gemini),
+          type: servers[name]?.httpUrl || servers[name]?.url ? 'HTTP' : 'stdio',
           enabled: servers[name]?.enabled !== false,
         })),
     };
@@ -144,7 +151,13 @@ export function content(x: any) {
   if (x.op === 'settings') {
     check(x.revision === revision, '配置已变化，请刷新');
     check(typeof x.model === 'string' && /^[\w./:-]{0,160}$/.test(x.model), '模型名无效');
-    if (x.model) doc.model = x.model;
+    if (gemini) {
+      check(x.url === undefined, '请在设备端设置 Gemini 服务地址');
+      check(doc.model === undefined || (doc.model && typeof doc.model === 'object' && !Array.isArray(doc.model)),
+        '无法识别 Gemini 模型配置');
+      if (x.model) (doc.model ??= {}).name = x.model;
+      else if (doc.model) delete doc.model.name;
+    } else if (x.model) doc.model = x.model;
     else delete doc.model;
     if (x.url !== undefined) {
       if (x.url) simpleUrl(x.url);
@@ -190,7 +203,7 @@ export function content(x: any) {
   }
   check(x.kind === 'mcp', '配置类型无效');
   if (x.op === 'export') {
-    const server = publicServer(servers[x.name]);
+    const server = publicServer(servers[x.name], gemini);
     check(server && servers[x.name].enabled !== false, '含参数、凭据或扩展配置，禁止自动同步');
     return { server };
   }
@@ -199,7 +212,8 @@ export function content(x: any) {
   else {
     const s = x.server;
     check(!Object.hasOwn(servers, x.name) || x.replace === true, '同名 MCP 已存在');
-    if (s?.url) servers[x.name] = { url: simpleUrl(s.url), ...(!codex && { type: 'http' }) };
+    if (s?.url) servers[x.name] = gemini ? { httpUrl: simpleUrl(s.url) }
+      : { url: simpleUrl(s.url), ...(!codex && { type: 'http' }) };
     else {
       check(
         typeof s?.command === 'string' &&

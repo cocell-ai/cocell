@@ -20,7 +20,6 @@ const exec = promisify(execFile);
 test('automatic archive persists registration status and preserves the directory', async (t) => {
   const { lifecycle } = await import('../dist/projects.js');
   const { host } = await import('../dist/drivers/host.js');
-  const { DatabaseSync } = await import('node:sqlite');
   const dir = mkdtempSync(join(tmpdir(), 'cocell-archive-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let driver = await lifecycle('dev', host(() => []), dir);
@@ -28,11 +27,9 @@ test('automatic archive persists registration status and preserves the directory
   driver.changeProject({ action: 'create', project: 'timer' });
   const workspace = (await driver.list())[0].cwd;
   writeFileSync(join(workspace, 'keep.txt'), 'keep');
-  driver.changeProject({ action: 'complete', project: 'timer' });
+  const { completedAt } = driver.changeProject({ action: 'complete', project: 'timer' });
   driver.close();
-  const db = new DatabaseSync(join(dir, 'projects.sqlite'));
-  db.prepare("UPDATE projects SET state = json_set(state, '$.completedAt', ?) WHERE name = 'timer'").run(Date.now() - 86400001);
-  db.close();
+  t.mock.method(Date, 'now', () => completedAt + 86400001);
   driver = await lifecycle('dev', host(() => []), dir);
   assert.equal((await driver.list())[0].lifecycle.status, 'archived');
   assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'keep');

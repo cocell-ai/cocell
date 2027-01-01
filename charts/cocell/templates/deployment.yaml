@@ -1,13 +1,8 @@
-{{- $server := .Values.server }}
-{{- $connector := .Values.connector }}
-{{- if not (or $server.enabled $connector.enabled) }}
-{{- fail "Enable server or connector" }}
+{{- if or (not .Values.server.enabled) (dig "enabled" false (.Values.connector | default dict)) }}
+{{- fail "This chart only deploys the server. Run cocell connector separately on the host." }}
 {{- end }}
-{{- if and $server.enabled (not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" .Values.image)) }}
+{{- if not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" .Values.image) }}
 {{- fail "Set image to a repository pinned by sha256 digest" }}
-{{- end }}
-{{- if and $connector.enabled (not $server.enabled) (not (hasPrefix "wss://" $connector.serverUrl)) }}
-{{- fail "Set connector.serverUrl to a wss:// origin in standalone mode" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -22,12 +17,6 @@ spec:
     metadata:
       labels: {app: {{ .Release.Name | quote }}}
     spec:
-      {{- if and $connector.enabled $connector.hostname }}
-      {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $connector.hostname) }}
-      {{- fail "connector.hostname must be a DNS label of at most 63 characters" }}
-      {{- end }}
-      hostname: {{ $connector.hostname | quote }}
-      {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -36,7 +25,6 @@ spec:
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
       containers:
-        {{- if $server.enabled }}
         - name: server
           {{- include "cocell.container" . | nindent 10 }}
           args: ["serve"]
@@ -44,59 +32,8 @@ spec:
             - {name: COCELL_BIND, value: "0.0.0.0"}
           envFrom:
             - secretRef:
-                name: {{ $server.secret | quote }}
+                name: {{ .Values.server.secret | quote }}
           readinessProbe:
             exec:
               command: ["node", "-e", "require('node:net').connect(7310,'127.0.0.1').on('connect',()=>process.exit(0))"]
             timeoutSeconds: 3
-        {{- end }}
-        {{- if $connector.enabled }}
-        {{- if not (regexMatch "^[^ @]+@sha256:[0-9a-f]{64}$" $connector.image) }}
-        {{- fail "Set connector.image to the shared runtime pinned by digest" }}
-        {{- end }}
-        - name: agent
-          {{- include "cocell.container" (dict "Values" $connector "agent" true) | nindent 10 }}
-          args: ["connect", "/config/config.json"]
-          env:
-            - {name: COCELL_PROJECT_DIR, value: /home/agent/.cocell/lifecycle}
-            {{- if not $server.enabled }}
-            - name: COCELL_URL
-              value: {{ $connector.serverUrl | quote }}
-            {{- end }}
-            {{- if $connector.clientTlsSecret }}
-            - {name: COCELL_CLIENT_CERT, value: /tls/tls.crt}
-            - {name: COCELL_CLIENT_KEY, value: /tls/tls.key}
-            {{- end }}
-          envFrom:
-            - secretRef:
-                name: {{ $connector.secret | quote }}
-          volumeMounts:
-            - {name: config, mountPath: /config, readOnly: true}
-            - {name: home, mountPath: /home/agent}
-            - {name: scratch, mountPath: /tmp}
-            {{- range $i,$p := $connector.projects }}
-            - {name: project-{{ $i }}, mountPath: {{ printf "/projects/%s" $p.name | quote }}}
-            {{- end }}
-            {{- if $connector.clientTlsSecret }}
-            - {name: tls, mountPath: /tls, readOnly: true}
-            {{- end }}
-      volumes:
-        - name: config
-          configMap:
-            name: {{ .Release.Name }}-projects-{{ list $connector.device $connector.projects | toJson | sha256sum | trunc 10 }}
-        - name: home
-          persistentVolumeClaim:
-            claimName: {{ $connector.homeClaim | quote }}
-        - name: scratch
-          emptyDir: {}
-        {{- range $i,$p := $connector.projects }}
-        - name: project-{{ $i }}
-          persistentVolumeClaim:
-            claimName: {{ $p.claim | quote }}
-        {{- end }}
-        {{- if $connector.clientTlsSecret }}
-        - name: tls
-          secret:
-            secretName: {{ $connector.clientTlsSecret | quote }}
-        {{- end }}
-        {{- end }}

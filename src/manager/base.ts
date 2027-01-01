@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   writeFileSync,
   unlinkSync,
@@ -24,7 +25,14 @@ export const services = {
   codex: 'cocell-codex-app-server',
   claude: 'cocell-claude-app-server',
   host: 'cocell-claude-app-server',
+  gemini: '',
 };
+export const hostEntry = 'claude-app-server/src/main.ts';
+export const hostPath = join(root, 'host', hostEntry);
+export function managedGemini() {
+  const path = join(bin, 'gemini');
+  return existsSync(path) && realpathSync(path).startsWith(join(root, 'packages/gemini') + '/');
+}
 export type Component = keyof typeof services;
 export const components = Object.keys(services) as Component[];
 export class Failure extends Error {}
@@ -36,8 +44,8 @@ export function component(x: unknown): Component {
   return x as Component;
 }
 export const pathEnv = [
-  dirname(process.execPath),
   bin,
+  dirname(process.execPath),
   '/usr/local/bin',
   '/usr/bin',
   '/bin',
@@ -92,6 +100,8 @@ export const maybe = (file: string, args: string[], timeout?: number) =>
   run(file, args, timeout).catch(() => '');
 export const ctl = (...args: string[]) => run('systemctl', ['--user', ...args], 35000);
 export async function state(c: Component) {
+  if (!services[c])
+    return { state: 'on-demand', enabled: false, pid: 0, started: '', memory: 0, exec: '' };
   const props = await maybe('systemctl', [
     '--user',
     'show',
