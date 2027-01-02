@@ -7,14 +7,15 @@ import { ApiError, centerApi } from './api.ts';
 import { configDir, createPrivate, deviceFile, readPrivate } from './config.ts';
 import { deviceIdentity, retryableCenterError, savedRegistration } from './daemon-config.ts';
 import { digest } from './management.ts';
-import { validName, type RemoteConnection } from './transport.ts';
+import { loopbackHost, validName, type RemoteConnection } from './transport.ts';
 
 type PairingOffer = { code: string; url: string; expiresIn: number; interval: number };
 type PairingStatus = { state: 'pending' } | { state: 'registered'; id: string };
 
 export async function pairConnector(
-  url: string, cert?: string, key?: string, previewPorts?: boolean, requestedDevice?: string,
+  server: Omit<RemoteConnection, 'credential'>, previewPorts?: boolean, requestedDevice?: string,
 ): Promise<RemoteConnection> {
+  const { url } = server;
   if (readPrivate(deviceFile) !== undefined) throw Error('A device registration already exists');
   const pending = join(configDir, 'pairing-' + digest(url) + '.json');
   let newPairing = false;
@@ -29,13 +30,13 @@ export async function pairConnector(
   const credential = JSON.parse(readPrivate(pending)!).token;
   if (typeof credential !== 'string' || !/^[a-f0-9]{64}$/.test(credential))
     throw Error('Invalid saved CoCell pairing state');
-  const connection = { url, credential, cert, key };
+  const connection = { ...server, credential };
 
   function save(id: string) {
     if (requestedDevice && requestedDevice !== id)
       throw Error('Project configuration does not match the paired device');
     try {
-      createPrivate(deviceFile, JSON.stringify({ url, token: credential, cert, key, previewPorts }, null, 2) + '\n');
+      createPrivate(deviceFile, JSON.stringify({ ...server, token: credential, previewPorts }, null, 2) + '\n');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const saved = savedRegistration()?.connection;
@@ -58,11 +59,14 @@ export async function pairConnector(
   const offer = await centerApi<PairingOffer>({ ...connection, credential: 'pairing' }, 'device-pairings', 'POST', {
     name: validName(host) ? host : 'device', tokenHash: digest(credential), device: requestedDevice,
   });
-  const link = new URL(offer.url);
+  const httpOrigin = server.insecure && url.startsWith('ws:') ? url.replace(/^ws:/, 'http:') : undefined;
+  const link = new URL(offer.url, httpOrigin);
   if (!/^[a-f0-9]{8}$/.test(offer.code) || !Number.isFinite(offer.expiresIn) || offer.expiresIn <= 0 ||
       !Number.isFinite(offer.interval) || offer.interval < 1 || link.username || link.password ||
       (link.protocol !== 'https:' &&
-        !(link.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(link.hostname))))
+        !(link.protocol === 'http:' && (httpOrigin
+          ? link.origin === httpOrigin
+          : loopbackHost(link.hostname)))))
     throw Error('Invalid pairing response');
   console.error('Open ' + link.href + ' to approve this device.');
   console.error('Confirmation code: ' + offer.code.toUpperCase());

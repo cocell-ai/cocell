@@ -18,24 +18,27 @@ export function token(key: 'COCELL_WEB_TOKEN' | 'COCELL_DEVICE_TOKEN' = 'COCELL_
   return value;
 }
 
-export function connectionUrl(path: string, server = process.env.COCELL_URL ?? 'ws://127.0.0.1:7310') {
+export const loopbackHost = (host: string) => ['127.0.0.1', 'localhost', '[::1]'].includes(host);
+
+export function connectionUrl(path: string, server = process.env.COCELL_URL ?? 'ws://127.0.0.1:7310', insecure = false) {
   const url = new URL(path, server);
   if (url.protocol === 'https:') url.protocol = 'wss:';
   if (url.protocol === 'http:') url.protocol = 'ws:';
   if (url.username || url.password) throw new Error('Credentials in server URL are not allowed');
   if (
     url.protocol !== 'wss:' &&
-    !(url.protocol === 'ws:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
+    !(url.protocol === 'ws:' && (loopbackHost(url.hostname) || insecure))
   ) {
-    throw new Error('Use wss:// for remote connections');
+    throw new Error('Use wss:// for remote connections or explicitly allow plaintext with --insecure on a trusted network');
   }
   return url;
 }
 
-export type RemoteConnection = { url: string; credential: string; cert?: string; key?: string };
+export type RemoteConnection = { url: string; credential: string; cert?: string; key?: string; insecure?: boolean };
 
 export function connectionOptions(path: string, connection?: RemoteConnection) {
-  const url = connectionUrl(path, connection?.url);
+  const insecure = connection ? connection.insecure === true : process.env.COCELL_INSECURE === 'true';
+  const url = connectionUrl(path, connection?.url, insecure);
   const cert = connection ? connection.cert : process.env.COCELL_CLIENT_CERT;
   const key = connection ? connection.key : process.env.COCELL_CLIENT_KEY;
   if ((cert || key) && (!cert || !key || url.protocol !== 'wss:'))

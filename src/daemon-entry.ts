@@ -37,7 +37,7 @@ export async function startDaemon(options: {
   const occupied = () => Error('Local Connector socket path is occupied: ' + path + '. Stop the active Connector or inspect the stale path.');
   if (statPath(path)) throw occupied();
 
-  const local = await daemonLocal(options.previewPorts ?? registration?.previewPorts);
+  const local = await daemonLocal(registration?.connection.insecure ? false : options.previewPorts ?? registration?.previewPorts);
   const privatePath = join(dirname(path), '.sock-' + randomUUID().slice(-8));
   const services = new AbortController();
   let stopping = false;

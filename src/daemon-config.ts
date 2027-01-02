@@ -5,20 +5,21 @@ import { clientSettings, configDir, deviceFile, readPrivate, writePrivate } from
 import { Problem } from './management.ts';
 import { connectionUrl, validName, validToken, type RemoteConnection } from './transport.ts';
 
-export function serverOrigin(url: string) {
+export function serverOrigin(url: string, insecure = false) {
   const input = new URL(url);
   if (input.origin !== url.replace(/\/$/, '')) throw Error('Expected a CoCell Server origin');
-  return connectionUrl('/', url).origin;
+  return connectionUrl('/', url, insecure).origin;
 }
 
 export function remoteActor(server?: string): RemoteConnection | undefined {
   const client = clientSettings();
   if (!client?.COCELL_URL) return;
-  const url = serverOrigin(client.COCELL_URL);
+  const insecure = client.COCELL_INSECURE === 'true';
+  const url = serverOrigin(client.COCELL_URL, insecure);
   if (server && url !== server) throw new Problem(409, 'Remote login does not match the configured Server');
   const credential = client.COCELL_DEVICE_TOKEN ?? client.COCELL_WEB_TOKEN;
   if (!validToken(credential)) throw new Problem(401, 'Invalid remote login');
-  return { url, credential, cert: client.COCELL_CLIENT_CERT, key: client.COCELL_CLIENT_KEY };
+  return { url, credential, cert: client.COCELL_CLIENT_CERT, key: client.COCELL_CLIENT_KEY, insecure };
 }
 
 export async function deviceIdentity(connection: RemoteConnection, signal?: AbortSignal) {
@@ -57,8 +58,9 @@ export function savedRegistration() {
   const config = JSON.parse(raw);
   if (!validToken(config?.token) || typeof config.url !== 'string')
     throw Error('Invalid Connector registration settings');
+  const insecure = config.insecure === true;
   const connection: RemoteConnection = {
-    url: serverOrigin(config.url), credential: config.token, cert: config.cert, key: config.key,
+    url: serverOrigin(config.url, insecure), credential: config.token, cert: config.cert, key: config.key, insecure,
   };
   return { connection, previewPorts: config.previewPorts !== false };
 }
@@ -68,18 +70,20 @@ export async function loginRemote(data: Record<string, unknown>, server?: string
       (data.cert !== undefined && typeof data.cert !== 'string') ||
       (data.key !== undefined && typeof data.key !== 'string'))
     throw new Problem(400, 'Expected Server URL and token');
+  const insecure = data.insecure === true;
   let url;
   try {
-    url = serverOrigin(data.url);
+    url = serverOrigin(data.url, insecure);
   } catch {
     throw new Problem(400, 'Expected a CoCell Server origin');
   }
   if (server && server !== url) throw new Problem(409, 'Remote login does not match the configured Server');
   const { credential, cert, key } = data;
-  const actor = await centerApi<ClientIdentity>({ url, credential, cert, key }, 'me');
+  const actor = await centerApi<ClientIdentity>({ url, credential, cert, key, insecure }, 'me');
   if (actor.kind !== 'web' && (actor.kind !== 'device' || !validName(actor.id)))
     throw new Problem(502, 'Invalid login response');
   const config: Record<string, string> = { COCELL_URL: url };
+  if (insecure && url.startsWith('ws:')) config.COCELL_INSECURE = 'true';
   config[actor.kind === 'web' ? 'COCELL_WEB_TOKEN' : 'COCELL_DEVICE_TOKEN'] = credential;
   if (cert) config.COCELL_CLIENT_CERT = cert;
   if (key) config.COCELL_CLIENT_KEY = key;

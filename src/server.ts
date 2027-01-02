@@ -30,7 +30,7 @@ interface Device {
   commands: string[];
 }
 
-function parseRegistration(raw: string) {
+function parseRegistration(raw: string, insecure: boolean) {
   let data;
   try {
     data = JSON.parse(raw);
@@ -68,7 +68,7 @@ function parseRegistration(raw: string) {
     const timeout = item.capabilities?.fileTimeout;
     const fileTimeout = files && Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 60000
       ? timeout : undefined;
-    const ports = item.capabilities?.ports === true ? true : undefined;
+    const ports = !insecure && item.capabilities?.ports === true ? true : undefined;
     projects.set(item.name, {
       cwd: item.cwd,
       aliasFor: item.aliasFor,
@@ -109,25 +109,27 @@ function previewAvailable(project: Project) {
   return !status || status === 'active' || status === 'completed';
 }
 
-export async function serve() {
+export async function serve(insecure = process.env.COCELL_INSECURE === 'true') {
   const web = token('COCELL_WEB_TOKEN');
   if (web.length < 16) throw Error('COCELL_WEB_TOKEN must be at least 16 characters');
   const url = process.env.COCELL_DATABASE_URL;
   if (!url) throw Error('Set COCELL_DATABASE_URL');
   const pairingOrigin = process.env.COCELL_PAIRING_WEB_ORIGIN
-    ? pairingWebOrigin(process.env.COCELL_PAIRING_WEB_ORIGIN) : undefined;
-  const store = database(url);
-  try {
-    await store.check();
-    if (pairingOrigin) await store.pairing.check();
-  } catch {
-    await store.close();
-    throw Error('PostgreSQL unavailable or missing CoCell schema');
-  }
-  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin);
+    ? pairingWebOrigin(process.env.COCELL_PAIRING_WEB_ORIGIN, insecure) : undefined;
+  if (insecure) console.error('Warning: plaintext access enabled. Use only on a trusted network. Port previews are disabled.');
+  const store = await database(url, !!pairingOrigin || insecure);
+  return listen(store, web, Number(process.env.COCELL_PORT ?? 7310), pairingOrigin, insecure);
 }
 
-export function listen(store: Store, web: string, port: number, pairingOrigin?: string) {
+export function listen(store: Store, web: string, port: number, pairingOrigin?: string, insecure = false) {
+  // Core listens behind a trusted TLS proxy. Plain internal hops use loopback.
+  function checkTransport(req: IncomingMessage) {
+    const protocol = req.headers['x-forwarded-proto'];
+    if (insecure || protocol === 'https' || protocol === 'wss') return;
+    const peer = req.socket.remoteAddress;
+    if (protocol || (peer !== '127.0.0.1' && peer !== '::1' && peer !== '::ffff:127.0.0.1'))
+      throw new Problem(403, 'Use HTTPS or WSS');
+  }
   const authenticate = authorization(store, web);
   const devices = new Map<string, Device>();
   const streams = connectorStreams();
@@ -156,10 +158,11 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
   }
   const http = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
     try {
+      checkTransport(req);
       const version = generation;
       const pairingPath = /^\/v1\/device-pairings(?:\/([a-f0-9]{8})(?:\/(approve|claim))?)?$/.exec(req.url ?? '');
       if (pairingPath) {
-        if (!pairingOrigin) throw new Problem(404, 'Device pairing is disabled');
+        if (!pairingOrigin && !insecure) throw new Problem(404, 'Device pairing is disabled');
         const path = pairingPath.slice(1).filter((value): value is string => value !== undefined);
         const result = await devicePairing(req, path, store.pairing, pairingOrigin, async () => {
           const actor = await authenticate(req);
@@ -221,6 +224,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
     const timer = setTimeout(() => stream.destroy(), 8000);
     stream.on('error', () => stream.destroy());
     try {
+      checkTransport(req);
       const version = generation;
       const service = serviceRoute(req.url!);
       if (service) {
@@ -433,7 +437,7 @@ export function listen(store: Store, web: string, port: number, pairingOrigin?: 
       });
       socket.on('message', (raw, binary) => {
         if (socket.readyState !== WebSocket.OPEN) return;
-        const registration = !binary && parseRegistration(raw.toString());
+        const registration = !binary && parseRegistration(raw.toString(), insecure);
         if (!registration || (!active && devices.has(id)))
           return socket.close(1008, 'Invalid projects or duplicate device');
         const { projects, commands } = registration;
