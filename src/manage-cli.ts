@@ -8,6 +8,7 @@ import {
 import { resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
+import { serverOrigin } from './daemon-config.ts';
 import {
   changeProject,
   daemonApi,
@@ -53,21 +54,18 @@ async function readToken() {
 async function login(args: string[], socketPath: string) {
   const { values, positionals } = parseArgs({
     args,
-    options: { server: { type: 'string' }, token: { type: 'string' } },
+    options: { server: { type: 'string' }, token: { type: 'string' }, insecure: { type: 'boolean' } },
   });
   if (positionals.length || !values.server || (values.token !== undefined && values.token !== '-'))
-    throw Error('Use login --server URL [--token -]');
-  const url = new URL(values.server);
-  if (
-    !['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) ||
-    url.origin !== values.server.replace(/\/$/, '')
-  )
-    throw Error('Expected a server origin');
+    throw Error('Use login --server URL [--token -] [--insecure]');
+  const url = serverOrigin(values.server, values.insecure);
+  const insecure = values.insecure && url.startsWith('ws:');
+  if (insecure) console.error('Warning: this login sends credentials and data in plaintext.');
   const secret = await readToken();
   if (!validToken(secret)) throw Error('Invalid token');
   const { COCELL_CLIENT_CERT: cert, COCELL_CLIENT_KEY: key } = process.env;
   return daemonApi(socketPath, 'local/login', 'POST', {
-    url: url.origin, credential: secret, cert: cert && resolve(cert), key: key && resolve(key),
+    url, insecure, credential: secret, cert: cert && resolve(cert), key: key && resolve(key),
   });
 }
 

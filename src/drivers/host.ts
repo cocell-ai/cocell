@@ -44,6 +44,7 @@ const exec: Driver['exec'] = async (project, path, args, io) => {
   const cwd = project?.cwd ?? homedir();
   const env = { ...process.env };
   delete env.COCELL_WEB_TOKEN;
+  delete env.COCELL_INSECURE;
   delete env.COCELL_DATABASE_URL;
   delete env.COCELL_TOKEN;
   delete env.COCELL_DEVICE_TOKENS;

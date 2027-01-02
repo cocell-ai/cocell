@@ -73,6 +73,43 @@ jobs:
           path: ${{ runner.temp }}/cocell-release/
           if-no-files-found: error
 
+  server-image:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/cocell-ai/cocell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cocell-cli-${{ github.sha }}
+          path: local
+      - name: Build the server from the tested CLI package
+        run: |
+          mv local/cocell-cli.tgz local/cocell-cli-server.tgz
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
+          docker run --rm "$IMAGE:sha-$GITHUB_SHA" --version | grep -F "+$GITHUB_SHA"
+      - name: Publish the server to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          tag="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$tag"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')" == "$GITHUB_SHA" ]]; then
+            docker tag "$tag" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+
   publish:
     needs: package
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'

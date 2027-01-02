@@ -8,7 +8,7 @@ export type Change =
   | { action: 'rotate'; hash: string }
   | { action: 'revoke' };
 
-type Pairing = {
+export type Pairing = {
   code: string;
   id: string;
   name: string;
@@ -17,7 +17,44 @@ type Pairing = {
   claimed: boolean;
 };
 
-export function database(url: string) {
+export type StoredDevice = {
+  id: string;
+  role: Role;
+  createdAt: Date | string;
+  lastSeenAt: Date | string | null;
+  revokedAt: Date | string | null;
+};
+export type Store = {
+  pairing: {
+    begin(code: string, hash: string, id: string, name: string): Promise<Pairing | undefined>;
+    inspect(code: string): Promise<Pairing | undefined>;
+    approve(code: string): Promise<Pairing | undefined>;
+    claim(code: string, hash: string): Promise<Pairing | 'conflict' | undefined>;
+  };
+  authenticate(hash: string): Promise<Identity | undefined>;
+  devices(scope: string | null): Promise<StoredDevice[]>;
+  change(id: string, change: Change): Promise<StoredDevice | undefined>;
+  seen(ids: string[]): Promise<void>;
+  close(): Promise<void>;
+};
+
+export async function database(url: string, pairing: boolean): Promise<Store> {
+  if (url.startsWith('sqlite:')) {
+    const { sqliteStore } = await import('./sqlite-store.ts');
+    return sqliteStore(url);
+  }
+  const store = postgresStore(url);
+  try {
+    await store.check();
+    if (pairing) await store.pairing.check();
+    return store;
+  } catch {
+    await store.close();
+    throw Error('PostgreSQL unavailable or missing CoCell schema');
+  }
+}
+
+function postgresStore(url: string) {
   const sql = postgres(url, {
     max: 5,
     connect_timeout: 5,
@@ -82,12 +119,12 @@ export function database(url: string) {
       return row;
     },
     async devices(scope: string | null) {
-      return sql`select ${fields} from devices
+      return sql<StoredDevice[]>`select ${fields} from devices
         where revoked_at is null and (${scope}::text is null or id=${scope}) order by id`;
     },
     async change(id: string, change: Change) {
       if (change.action === 'create') {
-        const [row] = await sql`insert into devices(id, role, token_hash)
+        const [row] = await sql<StoredDevice[]>`insert into devices(id, role, token_hash)
           values (${id}, ${change.role}, ${change.hash}) on conflict (id) do nothing returning ${fields}`;
         return row;
       }
@@ -97,7 +134,7 @@ export function database(url: string) {
           : change.action === 'rotate'
             ? sql`token_hash=${change.hash}, revoked_at=null`
             : sql`token_hash=null, revoked_at=coalesce(revoked_at,now())`;
-      const [row] = await sql`update devices set ${set} where id=${id} returning ${fields}`;
+      const [row] = await sql<StoredDevice[]>`update devices set ${set} where id=${id} returning ${fields}`;
       return row;
     },
     async seen(ids: string[]) {
@@ -106,4 +143,3 @@ export function database(url: string) {
     close: () => sql.end({ timeout: 3 }),
   };
 }
-export type Store = ReturnType<typeof database>;

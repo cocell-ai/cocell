@@ -2,13 +2,13 @@ import { randomBytes } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { digest, input, Problem } from './management.ts';
 import type { Identity, Store } from './store.ts';
-import { validName } from './transport.ts';
+import { loopbackHost, validName } from './transport.ts';
 
-export function pairingWebOrigin(value: string) {
+export function pairingWebOrigin(value: string, insecure = false) {
   const url = new URL(value);
   if (url.origin !== value.replace(/\/$/, '') ||
       (url.protocol !== 'https:' &&
-        !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))))
+        !(url.protocol === 'http:' && (loopbackHost(url.hostname) || insecure))))
     throw Error('Expected an HTTPS CoCell Web origin');
   return url.origin;
 }
@@ -20,7 +20,7 @@ export async function devicePairing(
   req: IncomingMessage,
   path: string[],
   store: Store['pairing'],
-  origin: string,
+  origin: string | undefined,
   authenticate: () => Promise<Identity>,
 ) {
   if (req.headers.origin !== undefined) throw new Problem(403, 'Use a trusted API client');
@@ -34,9 +34,9 @@ export async function devicePairing(
     const row = await store.begin(randomBytes(4).toString('hex'), tokenHash as string, id, name);
     if (!row) throw new Problem(429, 'Device pairing temporarily unavailable');
     if (device !== undefined && row.id !== device) throw new Problem(409, 'Another pairing is pending for this device token');
-    const verification = new URL('/', origin);
-    verification.searchParams.set('pair', row.code);
-    return { code: row.code, url: verification.toString(),
+    // Let the Connector resolve a shared LAN address without trusting the HTTP Host header.
+    const link = '/?pair=' + row.code;
+    return { code: row.code, url: origin ? new URL(link, origin).href : link,
       expiresIn: Math.max(1, Math.ceil((Number(new Date(row.expiresAt)) - Date.now()) / 1000)), interval: 5 };
   }
   if (!hex(code, 8) || path.length > 2) throw new Problem(404, 'Pairing not found');

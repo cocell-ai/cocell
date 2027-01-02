@@ -8,6 +8,7 @@ import { deviceExecTarget, dial, validExecTarget, validName, forward } from './t
 export function loadClientConfig() {
   const keys = [
     'COCELL_URL',
+    'COCELL_INSECURE',
     'COCELL_WEB_TOKEN',
     'COCELL_DEVICE_TOKEN',
     'COCELL_CLIENT_CERT',

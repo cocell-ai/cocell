@@ -111,7 +111,7 @@ async function runExec(socket: WebSocket, raw: string, execute: (args: string[],
   if (socket.readyState === WebSocket.OPEN) socket.send(String(code));
 }
 
-export async function connect(file: string) {
+export async function connect(file: string, allowPlaintext = process.env.COCELL_INSECURE === 'true') {
   function readConfig() {
     const contents = readFileSync(file, 'utf8');
     let config;
@@ -128,16 +128,18 @@ export async function connect(file: string) {
     throw Error('Expected previewPorts to be a boolean');
   const env = process.env;
   const saved = env.COCELL_DEVICE_TOKEN === undefined ? savedRegistration()?.connection : undefined;
-  const url = connectionUrl('/', env.COCELL_URL ?? saved?.url).origin;
+  const url = connectionUrl('/', env.COCELL_URL ?? saved?.url, saved ? saved.insecure : allowPlaintext).origin;
   if (saved && (url !== saved.url || env.COCELL_CLIENT_CERT || env.COCELL_CLIENT_KEY))
     throw Error('Supply a device token when overriding saved connection settings');
+  const options = { url, cert: env.COCELL_CLIENT_CERT, key: env.COCELL_CLIENT_KEY, insecure: allowPlaintext && url.startsWith('ws:') };
   const connection = saved ?? (env.COCELL_DEVICE_TOKEN === undefined && env.COCELL_URL
-    ? await pairConnector(url, env.COCELL_CLIENT_CERT, env.COCELL_CLIENT_KEY, config.previewPorts, config.device)
-    : {
-        url, credential: token('COCELL_DEVICE_TOKEN'),
-        cert: env.COCELL_CLIENT_CERT, key: env.COCELL_CLIENT_KEY,
-      });
+    ? await pairConnector(options, config.previewPorts, config.device)
+    : { ...options, credential: token('COCELL_DEVICE_TOKEN') });
   env.COCELL_URL = connection.url;
+  if (connection.insecure) {
+    console.error('Warning: this Connector sends credentials and data in plaintext. Port previews are disabled.');
+    env.COCELL_INSECURE = 'true';
+  } else delete env.COCELL_INSECURE;
   if (connection.cert) env.COCELL_CLIENT_CERT = connection.cert;
   if (connection.key) env.COCELL_CLIENT_KEY = connection.key;
   const device = await (saved ? waitForDeviceIdentity : deviceIdentity)(connection);
@@ -152,7 +154,7 @@ export async function connect(file: string) {
     if (!reload) return initial;
     return projects(readConfig());
   };
-  return runConnector(device, connection.credential, host(load, config.previewPorts, commands(config.commands ?? [])));
+  return runConnector(device, connection.credential, host(load, connection.insecure ? false : config.previewPorts, commands(config.commands ?? [])));
 }
 
 export async function runConnector(

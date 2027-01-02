@@ -7,9 +7,10 @@ Use a device token for its permitted scope or a Web token for global administrat
 const help = new Map([
   [
     'login',
-    `cocell login --server URL [--token -]
+    `cocell login --server URL [--token -] [--insecure]
 
 Enter a Web or Device token via hidden prompt or stdin. Replaces client.env after verification.
+--insecure saves permission to use HTTP/WS for this login on a trusted network.
 Set both COCELL_CLIENT_CERT and COCELL_CLIENT_KEY when mutual TLS is required.`,
   ],
   [
@@ -31,20 +32,25 @@ Rotation reactivates a revoked device. ${clientHelp}`,
   ],
   [
     'serve',
-    `cocell serve
+    `cocell serve [--insecure]
 
-Set COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Initialize PostgreSQL with sql/schema.sql.
-For browser pairing, apply sql/device-pairings.sql and set COCELL_PAIRING_WEB_ORIGIN.
+Set COCELL_WEB_TOKEN and COCELL_DATABASE_URL. Use sqlite:///absolute/path/core.sqlite
+in a private directory for one server, or initialize PostgreSQL with sql/schema.sql.
+For browser pairing, set COCELL_PAIRING_WEB_ORIGIN and, on PostgreSQL, apply sql/device-pairings.sql.
+--insecure or COCELL_INSECURE=true enables plaintext pairing on a shared Web/Server address
+and disables port previews. Use only on a trusted network.
 Default listener: 127.0.0.1:7310 (COCELL_BIND, COCELL_PORT).`,
   ],
   [
     'connector',
-    `cocell connector [--server URL] [--pair | --token -] [--background] [--preview-ports|--no-preview-ports]
-cocell connector --config CONFIG.json
+    `cocell connector [--server URL] [--pair | --token -] [--background] [--insecure] [--preview-ports|--no-preview-ports]
+cocell connector --config CONFIG.json [--insecure]
 
 Provides discovery and remote command execution.
 Run without arguments to use the local Connector and any saved Server registration.
 Use --server URL --pair to register a device or --server URL --token - to read an existing device token.
+--insecure permits plaintext HTTP/WS on a trusted network and disables port previews.
+Saved registrations remember this choice. HTTPS/WSS still verify certificates.
 --background enables cocell-connector.service on Linux user systemd.
 An explicit CONFIG.json uses COCELL_DEVICE_TOKEN and its own project list.
 Host port preview connects to this device's 127.0.0.1 and is enabled by default.
@@ -135,7 +141,8 @@ async function main() {
   }
   if (args.length === 1 && args[0] === '--help' && help.has(command))
     return console.log(help.get(command));
-  if (command === 'serve' && !args.length) return (await import('./server.ts')).serve();
+  if (command === 'serve' && (!args.length || (args.length === 1 && args[0] === '--insecure')))
+    return (await import('./server.ts')).serve(args.length ? true : undefined);
   if (
     ['device', 'login', 'whoami', 'list', 'file'].includes(command) ||
     (command === 'project' &&
